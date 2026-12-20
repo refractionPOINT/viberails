@@ -1,0 +1,540 @@
+//! Tests of the hook -> cloud path (`src/hooks/hook.rs` and `src/cloud/query.rs`
+//! through the provider IO): the `viberails` binary is run the way an AI tool
+//! runs it (payload on stdin, or as an argument for Codex) against a local
+//! stand-in for the org's hook endpoint, with config and data directories
+//! isolated per test. Covers the allow/deny verdicts, what is sent to the
+//! cloud, and what `fail_open` does when the cloud cannot be used.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+const OID: &str = "test-oid";
+const SECRET: &str = "test-secret";
+const INSTALL_ID: &str = "test-install-id";
+
+/// One HTTP request as the mock cloud received it.
+struct CapturedRequest {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl CapturedRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).expect("request body should be JSON")
+    }
+}
+
+/// A local stand-in for the org's hook endpoint. It answers every request
+/// with a fixed status and body and records what it received.
+struct MockCloud {
+    port: u16,
+    requests: Arc<Mutex<Vec<CapturedRequest>>>,
+}
+
+impl MockCloud {
+    fn start(status: u16, body: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock cloud");
+        let port = listener.local_addr().expect("mock cloud address").port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let body = body.to_string();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let Some(request) = read_request(&stream) else {
+                    continue;
+                };
+                seen.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(request);
+                let reply = format!(
+                    "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        Self { port, requests }
+    }
+
+    /// The hook URL as the org config stores it: the last segment is the secret.
+    fn hook_url(&self) -> String {
+        format!("http://127.0.0.1:{}/{OID}/viberails-adapter/{SECRET}", self.port)
+    }
+
+    fn requests(&self) -> MutexGuard<'_, Vec<CapturedRequest>> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn read_request(stream: &TcpStream) -> Option<CapturedRequest> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line).ok()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let url = parts.next()?.to_string();
+
+    let mut headers = Vec::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).ok()?;
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        let (key, value) = line.split_once(':')?;
+        headers.push((key.trim().to_ascii_lowercase(), value.trim().to_string()));
+    }
+
+    let length = headers
+        .iter()
+        .find(|(key, _)| key == "content-length")
+        .and_then(|(_, value)| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).ok()?;
+
+    Some(CapturedRequest {
+        method,
+        url,
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
+}
+
+/// A hook URL on a local port nothing listens on.
+fn unreachable_hook_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind free port");
+    let port = listener.local_addr().expect("free port address").port();
+    drop(listener);
+    format!("http://127.0.0.1:{port}/{OID}/viberails-adapter/{SECRET}")
+}
+
+/// Isolated config/data/home directories holding one config.json.
+struct Sandbox {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Sandbox {
+    fn new(user: &Value, oid: &str, hook_url: &str) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().to_path_buf();
+        for sub in ["config", "data", "home", "bin"] {
+            std::fs::create_dir_all(root.join(sub)).expect("create sandbox dir");
+        }
+        let config = json!({
+            "user": user,
+            "install_id": INSTALL_ID,
+            "org": { "oid": oid, "name": "Test Org", "url": hook_url },
+        });
+        std::fs::write(
+            root.join("config").join("config.json"),
+            serde_json::to_vec_pretty(&config).expect("serialize config"),
+        )
+        .expect("write config");
+        Self { _dir: dir, root }
+    }
+
+    fn run(&self, args: &[&str], stdin: &str) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_viberails"))
+            .args(args)
+            .env("HOME", self.root.join("home"))
+            .env("XDG_CONFIG_HOME", self.root.join("home"))
+            .env("XDG_DATA_HOME", self.root.join("home"))
+            .env("VIBERAILS_CONFIG_DIR", self.root.join("config"))
+            .env("VIBERAILS_DATA_DIR", self.root.join("data"))
+            .env("VIBERAILS_BIN_DIR", self.root.join("bin"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start viberails");
+        if let Some(mut input) = child.stdin.take() {
+            // The hook may exit before reading stdin (e.g. config errors).
+            let _ = input.write_all(stdin.as_bytes());
+        }
+        child.wait_with_output().expect("wait for viberails")
+    }
+}
+
+fn user(fail_open: bool) -> Value {
+    json!({
+        "fail_open": fail_open,
+        "audit_tool_use": true,
+        "audit_prompts": true,
+        "debug": false,
+        "auto_upgrade": false,
+    })
+}
+
+fn tool_use() -> Value {
+    json!({
+        "session_id": "session-123",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "rm -rf /tmp/build" },
+    })
+}
+
+fn line(value: &Value) -> String {
+    format!("{value}\n")
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn assert_success(out: &Output) {
+    assert!(
+        out.status.success(),
+        "viberails exited with {:?}\nstdout: {}\nstderr: {}",
+        out.status,
+        stdout(out),
+        stderr(out)
+    );
+}
+
+/// The block answer the hook wrote to stdout.
+fn block_answer(out: &Output) -> Value {
+    serde_json::from_str(&stdout(out))
+        .unwrap_or_else(|e| panic!("expected a block answer on stdout ({e}): {:?}", stdout(out)))
+}
+
+// ---- tool use: verdicts ----
+
+#[test]
+fn tool_use_allowed_by_cloud_is_approved_silently() {
+    let cloud = MockCloud::start(200, r#"{"success":true}"#);
+    let sandbox = Sandbox::new(&user(false), OID, &cloud.hook_url());
+    let payload = tool_use();
+
+    let out = sandbox.run(&["claude-callback"], &line(&payload));
+
+    assert_success(&out);
+    assert_eq!(stdout(&out), "", "approve must write nothing");
+
+    let requests = cloud.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(
+        request.url,
+        format!("/{OID}/viberails-adapter"),
+        "the secret is sent as a header, not in the URL"
+    );
+    assert_eq!(request.header("lc-secret"), Some(SECRET));
+
+    let body = request.json();
+    let meta = &body["meta_data"];
+    assert_eq!(meta["type"], "auth");
+    assert_eq!(meta["source"], "claudecode");
+    assert_eq!(meta["installation_id"], INSTALL_ID);
+    assert_eq!(meta["session_id"], "session-123");
+    assert!(meta["request_id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(meta["ts"].as_u64().is_some_and(|ts| ts > 0));
+    assert!(meta["version"]["version"].is_string());
+    assert_eq!(body["auth"], payload);
+    assert!(body.get("notify").is_none());
+}
+
+#[test]
+fn tool_use_denied_by_cloud_is_blocked_with_the_policy_reason() {
+    let cloud = MockCloud::start(
+        200,
+        r#"{"success":false,"reason":"destructive command","rule":"no-rm-rf"}"#,
+    );
+    let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert_success(&out);
+    assert_eq!(
+        block_answer(&out),
+        json!({
+            "decision": "block",
+            "reason": "Command blocked by policy. Reason: destructive command Rule: no-rm-rf",
+        })
+    );
+}
+
+#[test]
+fn tool_use_denied_without_details_is_still_blocked() {
+    let cloud = MockCloud::start(200, r#"{"success":false}"#);
+    let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert_success(&out);
+    assert_eq!(
+        block_answer(&out),
+        json!({ "decision": "block", "reason": "Command blocked by policy." })
+    );
+}
+
+#[test]
+fn tool_use_is_not_sent_when_audit_tool_use_is_off() {
+    let cloud = MockCloud::start(200, r#"{"success":false}"#);
+    let mut settings = user(false);
+    settings["audit_tool_use"] = json!(false);
+    let sandbox = Sandbox::new(&settings, OID, &cloud.hook_url());
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert_success(&out);
+    assert_eq!(stdout(&out), "");
+    assert_eq!(cloud.requests().len(), 0);
+}
+
+// ---- tool use: cloud failures and fail_open ----
+
+#[test]
+fn cloud_error_status_with_fail_open_approves() {
+    let cloud = MockCloud::start(500, "upstream exploded");
+    let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert_success(&out);
+    assert_eq!(stdout(&out), "");
+    assert_eq!(cloud.requests().len(), 1);
+}
+
+#[test]
+fn cloud_error_status_with_fail_closed_blocks() {
+    let cloud = MockCloud::start(500, "upstream exploded");
+    let sandbox = Sandbox::new(&user(false), OID, &cloud.hook_url());
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert_success(&out);
+    assert_eq!(
+        block_answer(&out),
+        json!({
+            "decision": "block",
+            "reason": "viberails cloud failure (Authorization request failed with status 500: upstream exploded)",
+        })
+    );
+}
+
+#[test]
+fn unreachable_cloud_with_fail_open_approves() {
+    let sandbox = Sandbox::new(&user(true), OID, &unreachable_hook_url());
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert_success(&out);
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn unreachable_cloud_with_fail_closed_blocks_without_leaking_the_secret() {
+    let sandbox = Sandbox::new(&user(false), OID, &unreachable_hook_url());
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert_success(&out);
+    let answer = block_answer(&out);
+    assert_eq!(answer["decision"], "block");
+    let reason = answer["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.starts_with("viberails cloud failure (Failed to connect to hook server at"),
+        "{reason}"
+    );
+    assert!(!reason.contains(SECRET), "block reason exposes the secret: {reason}");
+}
+
+#[test]
+fn invalid_cloud_response_with_fail_closed_blocks() {
+    let cloud = MockCloud::start(200, "<html>not json</html>");
+    let sandbox = Sandbox::new(&user(false), OID, &cloud.hook_url());
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert_success(&out);
+    let answer = block_answer(&out);
+    assert_eq!(answer["decision"], "block");
+    assert!(
+        answer["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("invalid JSON")),
+        "{answer}"
+    );
+}
+
+#[test]
+fn invalid_cloud_response_with_fail_open_approves() {
+    let cloud = MockCloud::start(200, "<html>not json</html>");
+    let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert_success(&out);
+    assert_eq!(stdout(&out), "");
+}
+
+// ---- configuration problems (hook.rs, before any cloud call) ----
+
+#[test]
+fn unusable_hook_url_with_fail_open_lets_the_tool_run() {
+    let sandbox = Sandbox::new(&user(true), OID, "http://127.0.0.1:9/too-short");
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert_success(&out);
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn unusable_hook_url_with_fail_closed_is_an_error() {
+    let sandbox = Sandbox::new(&user(false), OID, "http://127.0.0.1:9/too-short");
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    assert!(
+        stderr(&out).contains("Unable to initialize Cloud API"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn unauthorized_install_is_an_error_and_calls_no_cloud() {
+    let cloud = MockCloud::start(200, r#"{"success":true}"#);
+    let sandbox = Sandbox::new(&user(true), "", &cloud.hook_url());
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    assert!(stderr(&out).contains("not authorized"), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(cloud.requests().len(), 0);
+}
+
+// ---- prompts and other non-tool events: notify only ----
+
+#[test]
+fn prompt_is_sent_as_a_notification_and_never_blocked() {
+    // Even a failing cloud must not block a prompt.
+    let cloud = MockCloud::start(500, "down");
+    let sandbox = Sandbox::new(&user(false), OID, &cloud.hook_url());
+    let payload = json!({
+        "session_id": "session-9",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "summarise the build log",
+    });
+
+    let out = sandbox.run(&["claude-callback"], &line(&payload));
+
+    assert_success(&out);
+    assert_eq!(stdout(&out), "");
+    let requests = cloud.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].header("lc-secret"), Some(SECRET));
+    let body = requests[0].json();
+    assert_eq!(body["meta_data"]["type"], "notify");
+    assert_eq!(body["meta_data"]["source"], "claudecode");
+    assert_eq!(body["meta_data"]["session_id"], "session-9");
+    assert_eq!(body["notify"], payload);
+    assert!(body.get("auth").is_none());
+}
+
+#[test]
+fn prompt_is_not_sent_when_audit_prompts_is_off() {
+    let cloud = MockCloud::start(200, "{}");
+    let mut settings = user(false);
+    settings["audit_prompts"] = json!(false);
+    let sandbox = Sandbox::new(&settings, OID, &cloud.hook_url());
+    let payload = json!({ "session_id": "s", "hook_event_name": "UserPromptSubmit", "prompt": "hi" });
+
+    let out = sandbox.run(&["claude-callback"], &line(&payload));
+
+    assert_success(&out);
+    assert_eq!(cloud.requests().len(), 0);
+}
+
+#[test]
+fn empty_stdin_is_not_an_error() {
+    let cloud = MockCloud::start(200, r#"{"success":true}"#);
+    let sandbox = Sandbox::new(&user(false), OID, &cloud.hook_url());
+
+    let out = sandbox.run(&["claude-callback"], "");
+
+    assert_success(&out);
+    assert_eq!(stdout(&out), "");
+    assert_eq!(cloud.requests().len(), 0);
+}
+
+// ---- Codex: payload as an argument (codex_hook) ----
+
+#[test]
+fn codex_notification_is_sent_and_cloud_errors_do_not_fail_the_hook() {
+    let cloud = MockCloud::start(500, "down");
+    let sandbox = Sandbox::new(&user(false), OID, &cloud.hook_url());
+    let payload = json!({
+        "type": "agent-turn-complete",
+        "turn-id": "turn-1",
+        "input-messages": ["fix the tests"],
+        "last-assistant-message": "done",
+    });
+
+    let out = sandbox.run(&["codex-callback", &payload.to_string()], "");
+
+    assert_success(&out);
+    let requests = cloud.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url, format!("/{OID}/viberails-adapter"));
+    assert_eq!(requests[0].header("lc-secret"), Some(SECRET));
+    let body = requests[0].json();
+    assert_eq!(body["meta_data"]["type"], "notify");
+    assert_eq!(body["meta_data"]["source"], "codex");
+    assert!(body["meta_data"].get("session_id").is_none());
+    assert_eq!(body["notify"], payload);
+}
+
+#[test]
+fn codex_invalid_payload_is_an_error() {
+    let cloud = MockCloud::start(200, "{}");
+    let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+
+    let out = sandbox.run(&["codex-callback", "not json"], "");
+
+    assert!(!out.status.success());
+    assert_eq!(cloud.requests().len(), 0);
+}
+
+#[test]
+fn codex_unusable_hook_url_with_fail_open_is_not_an_error() {
+    let sandbox = Sandbox::new(&user(true), OID, "http://127.0.0.1:9/too-short");
+
+    let out = sandbox.run(&["codex-callback", r#"{"type":"agent-turn-complete"}"#], "");
+
+    assert_success(&out);
+}
