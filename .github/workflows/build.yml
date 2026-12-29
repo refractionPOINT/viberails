@@ -291,6 +291,21 @@ jobs:
         steps:
             - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
+            # Every tag is published to customers as "latest", so every tag must be on master.
+            # The release job needs this job, so a failure here also blocks publishing.
+            - name: Require release tag on master
+              if: startsWith(github.ref, 'refs/tags/')
+              env:
+                  TAG: ${{ github.ref_name }}
+              run: |
+                  COMMIT=$(git rev-parse HEAD)
+                  git clone -q --bare --filter=tree:0 --single-branch --branch master https://github.com/refractionPOINT/viberails.git "$RUNNER_TEMP/master"
+                  if ! git -C "$RUNNER_TEMP/master" merge-base --is-ancestor "$COMMIT" master; then
+                      echo "::error::$TAG ($COMMIT) is not on master. Merge it first, then tag the merged commit."
+                      exit 1
+                  fi
+                  echo "$TAG ($COMMIT) is on master"
+
             - name: Download distribution artifacts
               uses: actions/download-artifact@v8
               with:
