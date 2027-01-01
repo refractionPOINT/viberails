@@ -352,6 +352,21 @@ impl OpenCode {
     }
 }
 
+impl OpenCode {
+    /// Updates our plugin if it is outdated, once `check` accepted the host.
+    pub(crate) fn refresh_if(&self, check: impl FnOnce() -> Result<()>) -> Result<bool> {
+        let outdated = match self.read_our_plugin() {
+            Some(contents) => contents != self.render_plugin()?,
+            None => false,
+        };
+        if outdated {
+            check()?;
+            self.install("plugin")?;
+        }
+        Ok(outdated)
+    }
+}
+
 impl Display for OpenCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "OpenCode")
@@ -420,16 +435,10 @@ impl LLmProviderTrait for OpenCode {
         host_version::require("OpenCode", "opencode", &MIN_VERSION)
     }
 
+    /// An `OpenCode` that is too old does not start with this plugin, and another
+    /// tool, whose path may not have `opencode`, can be what runs this.
     fn refresh(&self) -> Result<bool> {
-        let outdated = match self.read_our_plugin() {
-            Some(contents) => contents != self.render_plugin()?,
-            None => false,
-        };
-        if outdated {
-            self.check_host()?;
-            self.install("plugin")?;
-        }
-        Ok(outdated)
+        self.refresh_if(|| host_version::require_known("OpenCode", "opencode", &MIN_VERSION))
     }
 
     fn list(&self) -> Result<Vec<HookEntry>> {

@@ -19,13 +19,30 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// Fails when the tool in the path is older than `min`.
 ///
 /// A version that cannot be told is taken as recent enough: the tool may not have
-/// a command, such as a desktop application.
+/// a command, such as a desktop application, and the user asked for the hooks.
 ///
 /// Parameters:
 ///   - `display_name`: The tool, for the error
 ///   - `program`: Its command
 ///   - `min`: The oldest version that is accepted
 pub(crate) fn require(display_name: &str, program: &str, min: &Version) -> Result<()> {
+    if !is_recent(display_name, program, min)? {
+        warn!("Unable to tell the version of {display_name}, assuming {min} or later");
+    }
+    Ok(())
+}
+
+/// Like `require`, but also fails when the version cannot be told. For what the
+/// user did not ask for, and that an older version would not start with.
+pub(crate) fn require_known(display_name: &str, program: &str, min: &Version) -> Result<()> {
+    if !is_recent(display_name, program, min)? {
+        bail!("Unable to tell whether {display_name} is {min} or later");
+    }
+    Ok(())
+}
+
+/// Returns false when the version cannot be told, and fails when it is too old.
+fn is_recent(display_name: &str, program: &str, min: &Version) -> Result<bool> {
     // On Windows, npm installs a script, which its bare name does not find
     let version = version_of(Path::new(program))
         .or_else(|| cfg!(windows).then(|| version_of(Path::new(&format!("{program}.cmd"))))?);
@@ -34,11 +51,7 @@ pub(crate) fn require(display_name: &str, program: &str, min: &Version) -> Resul
         Some(version) if is_too_old(&version, min) => {
             bail!("{display_name} {version} is too old, upgrade it to {min} or later")
         }
-        Some(_) => Ok(()),
-        None => {
-            warn!("Unable to tell the version of {display_name}, assuming {min} or later");
-            Ok(())
-        }
+        version => Ok(version.is_some()),
     }
 }
 
@@ -124,8 +137,9 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_that_is_not_in_the_path_is_accepted() {
+    fn a_tool_that_is_not_in_the_path_is_only_accepted_on_request() {
         assert!(require("Tool", "viberails-no-such-program", &MIN).is_ok());
+        assert!(require_known("Tool", "viberails-no-such-program", &MIN).is_err());
     }
 
     #[cfg(windows)]

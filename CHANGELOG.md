@@ -85,6 +85,8 @@ All notable changes to viberails will be documented in this file.
 - **The fixes for Codex, OpenCode and OpenClaw reach existing installations.** An upgrade only
   replaced the binary, and left the files in the AI tools as they were. The first run of a new
   version now updates those that are installed, and tries again once an hour if one cannot be.
+  OpenCode is only updated once its version is known, as one older than 1.3.4 would not start:
+  if `opencode` is not in the path, run `viberails install`.
   It does not for GitHub Copilot CLI: run `viberails install` again there, since the new hooks
   apply to all your repositories. The next `viberails` command you run tells which tools were
   updated, as some have to be restarted, and Codex asks for your approval.

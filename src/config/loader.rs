@@ -2,15 +2,16 @@
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fs,
-    io::Write,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
 use crate::tui::{ConfigEntry, ConfigView};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use bon::Builder;
 use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::{
@@ -23,6 +24,9 @@ use crate::{
 use colored::Colorize;
 
 const CONFIG_FILE_NAME: &str = "config.json";
+
+/// Keeps the install ID of a configuration that was written without one.
+const INSTALL_ID_FILE_NAME: &str = "install_id";
 
 #[derive(clap::Args)]
 pub struct ConfigureArgs {
@@ -113,6 +117,25 @@ fn new_install_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+/// The ID in this file, which gets a new one if it does not exist. AI tools run
+/// several hooks at once, and only the first one to create it chooses the ID.
+fn shared_install_id(file: &Path) -> Result<String> {
+    let dir = file.parent().context("No directory for the install id")?;
+    let id = new_install_id();
+
+    let mut temp = NamedTempFile::new_in(dir)?;
+    temp.write_all(id.as_bytes())?;
+    match temp.persist_noclobber(file) {
+        Ok(_) => Ok(id),
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
+            let id = fs::read_to_string(file)?.trim().to_string();
+            ensure!(!id.is_empty(), "{} is empty", file.display());
+            Ok(id)
+        }
+        Err(e) => Err(e.error.into()),
+    }
+}
+
 impl Config {
     pub(crate) fn load_existing(config_file: &Path) -> Result<Self> {
         let config_string = read_config(config_file)?;
@@ -126,7 +149,11 @@ impl Config {
     /// Gives an ID to this installation, and saves it: each hook is a new process,
     /// and would otherwise look like another installation to the cloud.
     pub(crate) fn add_install_id(&mut self, config_file: &Path) {
-        self.install_id = new_install_id();
+        self.install_id = shared_install_id(&config_file.with_file_name(INSTALL_ID_FILE_NAME))
+            .unwrap_or_else(|e| {
+                warn!("Unable to share the install id: {e:#}");
+                new_install_id()
+            });
         info!("install id: {}", self.install_id);
 
         // In one step, as other hooks may be reading the file

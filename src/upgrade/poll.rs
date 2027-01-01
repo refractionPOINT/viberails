@@ -42,6 +42,18 @@ const DOWNLOAD_TIMEOUT_SECS: u64 = 30;
 /// Only for development/testing - production builds should never set this.
 const ENV_ALLOW_MISSING_CHECKSUM: &str = "VB_ALLOW_MISSING_CHECKSUM";
 
+/// Where the tests put their releases. It is not read by release builds.
+#[cfg(debug_assertions)]
+const ENV_UPGRADE_URL: &str = "VB_UPGRADE_URL";
+
+fn upgrade_url() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(url) = env::var(ENV_UPGRADE_URL) {
+        return url;
+    }
+    get_embedded_default("upgrade_url")
+}
+
 #[derive(Deserialize)]
 struct ReleaseInfo {
     version: String,
@@ -517,7 +529,7 @@ pub(super) fn self_upgrade_with_force(force: bool, verbose: bool) -> Result<supe
     let plat = std::env::consts::OS;
     let arch = get_arch();
 
-    let base_url = get_embedded_default("upgrade_url");
+    let base_url = upgrade_url();
     let artifact_name = format!("{PROJECT_NAME}-{plat}-{arch}{EXECUTABLE_EXT}");
 
     let rel_url = format!("{base_url}/release.json");

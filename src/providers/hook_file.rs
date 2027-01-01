@@ -50,13 +50,16 @@ pub(crate) fn write_text(path: &Path, content: &str) -> Result<()> {
             .with_context(|| format!("Unable to set permissions for {}", target.display()))?;
     }
 
-    // A file that is mounted on its own, in a container, can only be written in place
-    if let Err(e) = temp.persist(&target) {
-        warn!("Unable to replace {}: {e}", target.display());
-        fs::write(&target, content)
-            .with_context(|| format!("Unable to write {}", target.display()))?;
+    match temp.persist(&target) {
+        Ok(_) => Ok(()),
+        // It is mounted on its own, in a container: it can only be written in place
+        Err(e) if e.error.kind() == ErrorKind::ResourceBusy => {
+            warn!("Unable to replace {}: {e}", target.display());
+            fs::write(&target, content)
+        }
+        Err(e) => Err(e.error),
     }
-    Ok(())
+    .with_context(|| format!("Unable to write {}", target.display()))
 }
 
 /// The command that runs `program callback` in a POSIX shell.

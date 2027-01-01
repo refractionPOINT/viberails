@@ -159,6 +159,35 @@ fn test_missing_install_id_is_added_once() {
 }
 
 #[test]
+fn test_hooks_that_run_at_once_get_the_same_install_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.json");
+    std::fs::write(&file, "{}").unwrap();
+
+    // All of them read the file before one of them saves it
+    let configs: Vec<_> = (0..8)
+        .map(|_| Config::load_existing(&file).unwrap())
+        .collect();
+    let ids: std::collections::HashSet<_> = std::thread::scope(|scope| {
+        let hooks: Vec<_> = configs
+            .into_iter()
+            .map(|mut config| {
+                let file = &file;
+                scope.spawn(move || {
+                    config.add_install_id(file);
+                    config.install_id
+                })
+            })
+            .collect();
+        hooks.into_iter().map(|hook| hook.join().unwrap()).collect()
+    });
+
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let saved = Config::load_existing(&file).unwrap();
+    assert!(ids.contains(&saved.install_id));
+}
+
+#[test]
 fn test_decode_config() {
     let text = "{\"org\": \"Zoé\"}";
     let utf16 = |bom: [u8; 2], bytes: fn(u16) -> [u8; 2]| {

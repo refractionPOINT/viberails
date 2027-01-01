@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,6 +19,9 @@ use serde_json::{Value, json};
 const OID: &str = "test-oid";
 const SECRET: &str = "test-secret";
 const INSTALL_ID: &str = "test-install-id";
+
+/// Longer than anything takes on a busy machine, to fail rather than hang.
+const HANG: Duration = Duration::from_secs(30);
 
 /// One HTTP request as the mock cloud received it.
 struct CapturedRequest {
@@ -88,6 +92,63 @@ impl MockCloud {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    /// Where the releases are, when this stands in for the release server.
+    fn releases_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Waits for a process that was left running to ask for something.
+    fn wait_for_request(&self) {
+        let start = Instant::now();
+        while self.requests().is_empty() {
+            assert!(start.elapsed() < HANG, "no request");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// A server that accepts connections and never answers.
+struct SilentServer {
+    port: u16,
+    /// They stay open for as long as they are in there.
+    connections: Receiver<TcpStream>,
+}
+
+impl SilentServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind silent server");
+        let port = listener.local_addr().expect("silent server address").port();
+        let (sender, connections) = mpsc::channel();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if sender.send(stream).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { port, connections }
+    }
+
+    fn hook_url(&self) -> String {
+        format!(
+            "http://127.0.0.1:{}/{OID}/viberails-adapter/{SECRET}",
+            self.port
+        )
+    }
+}
+
+/// Whether the other side still waits for an answer, once it sent its request.
+fn is_still_waiting(stream: &mut TcpStream) -> bool {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut buffer = [0; 4096];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => return false,
+            Ok(_) => {}
+            Err(e) => return matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        }
+    }
 }
 
 fn read_request(stream: &TcpStream) -> Option<CapturedRequest> {
@@ -142,6 +203,8 @@ struct Sandbox {
     bin: PathBuf,
     /// Where Codex is configured.
     codex: PathBuf,
+    /// Where upgrades come from: nowhere, unless a test has a server for it.
+    releases: String,
 }
 
 impl Sandbox {
@@ -168,6 +231,7 @@ impl Sandbox {
             root,
             bin,
             codex,
+            releases: "http://127.0.0.1:1".to_string(),
         }
     }
 
@@ -234,6 +298,7 @@ impl Sandbox {
             .env("VIBERAILS_DATA_DIR", self.root.join("data"))
             .env("VIBERAILS_BIN_DIR", &self.bin)
             .env("CODEX_HOME", &self.codex)
+            .env("VB_UPGRADE_URL", &self.releases)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -697,13 +762,10 @@ fn event_on_several_lines_is_checked() {
 
 #[test]
 fn unresponsive_cloud_does_not_hold_up_every_tool_use() {
-    // Connections are completed by the system, and nothing ever answers them.
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind unresponsive cloud");
-    let port = listener.local_addr().expect("address").port();
-    let url = format!("http://127.0.0.1:{port}/{OID}/viberails-adapter/{SECRET}");
+    let cloud = SilentServer::start();
 
     for fail_open in [true, false] {
-        let sandbox = Sandbox::new(&user(fail_open), OID, &url);
+        let sandbox = Sandbox::new(&user(fail_open), OID, &cloud.hook_url());
         sandbox.add_cloud_failure(0);
 
         let start = Instant::now();
@@ -711,15 +773,14 @@ fn unresponsive_cloud_does_not_hold_up_every_tool_use() {
         let waited = start.elapsed();
         assert_success(&first);
         assert!(
-            waited > Duration::from_secs(4) && waited < Duration::from_secs(9),
+            waited > Duration::from_secs(4) && waited < HANG,
             "waited {waited:?}"
         );
 
-        let start = Instant::now();
+        // The next one does not even ask
         let second = sandbox.run(&["claude-callback"], &line(&tool_use()));
-        let waited = start.elapsed();
         assert_success(&second);
-        assert!(waited < Duration::from_secs(3), "waited {waited:?}");
+        assert_eq!(cloud.connections.try_iter().count(), 1);
 
         if fail_open {
             assert_eq!(stdout(&first), "");
@@ -903,10 +964,8 @@ fn codex_unusable_hook_url_with_fail_open_is_not_an_error() {
 /// Its upload may just be slow, which says nothing of the next tool use.
 #[test]
 fn large_tool_use_without_an_answer_does_not_pause_the_checks() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind unresponsive cloud");
-    let port = listener.local_addr().expect("address").port();
-    let url = format!("http://127.0.0.1:{port}/{OID}/viberails-adapter/{SECRET}");
-    let sandbox = Sandbox::new(&user(false), OID, &url);
+    let cloud = SilentServer::start();
+    let sandbox = Sandbox::new(&user(false), OID, &cloud.hook_url());
     sandbox.add_cloud_failure(10);
 
     let mut large = tool_use();
@@ -933,17 +992,21 @@ fn user_with_auto_upgrade() -> Value {
 #[test]
 fn hook_starts_the_upgrade_check_without_holding_up_the_tool() {
     let cloud = MockCloud::start(200, r#"{"success":true}"#);
-    let sandbox = Sandbox::new(&user_with_auto_upgrade(), OID, &cloud.hook_url());
+    let releases = SilentServer::start();
+    let mut sandbox = Sandbox::new(&user_with_auto_upgrade(), OID, &cloud.hook_url());
+    sandbox.releases = format!("http://127.0.0.1:{}", releases.port);
 
     // Returns once the hook's stdout and stderr are closed, as an AI tool waits
-    // for: a background process that kept them open would be noticed here.
-    let start = Instant::now();
+    // for. The upgrade cannot be over by then: it has no answer to its request.
     let out = sandbox.run_installed(&["claude-callback"], &line(&tool_use()));
-    let elapsed = start.elapsed();
-
     assert_success(&out);
     assert_eq!(stdout(&out), "");
-    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+
+    let mut upgrade = releases
+        .connections
+        .recv_timeout(HANG)
+        .expect("the upgrade asks for the release");
+    assert!(is_still_waiting(&mut upgrade));
 
     let state = sandbox.upgrade_state().expect("the check was recorded");
     assert!(state["last_poll"].as_u64().is_some_and(|ts| ts > 0));
@@ -1009,9 +1072,12 @@ fn hook_does_not_start_an_upgrade_it_cannot_record() {
 /// The check could start an upgrade that gets in the way of the one asked for.
 #[test]
 fn upgrade_command_is_not_followed_by_the_automatic_check() {
-    let sandbox = Sandbox::new(&user_with_auto_upgrade(), OID, &unreachable_hook_url());
+    let releases = MockCloud::start(404, "");
+    let mut sandbox = Sandbox::new(&user_with_auto_upgrade(), OID, &unreachable_hook_url());
+    sandbox.releases = releases.releases_url();
 
     assert_success(&sandbox.run_installed(&["upgrade"], ""));
+    releases.wait_for_request();
 
     let last_poll = sandbox
         .upgrade_state()
@@ -1025,10 +1091,13 @@ fn upgrade_command_is_not_followed_by_the_automatic_check() {
 fn installation_reached_through_a_link_is_kept_up_to_date() {
     let cloud = MockCloud::start(200, r#"{"success":true}"#);
     let mut sandbox = Sandbox::new(&user_with_auto_upgrade(), OID, &cloud.hook_url());
+    let releases = MockCloud::start(404, "");
+    sandbox.releases = releases.releases_url();
     sandbox.bin = sandbox.root.join("link");
     std::os::unix::fs::symlink(sandbox.root.join("bin"), &sandbox.bin).expect("create link");
 
     assert_success(&sandbox.run_installed(&["claude-callback"], &line(&tool_use())));
+    releases.wait_for_request();
     assert!(sandbox.upgrade_state().is_some());
     let updated = std::fs::read_dir(sandbox.root.join("data"))
         .expect("read data dir")

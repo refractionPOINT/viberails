@@ -175,19 +175,28 @@ mod tests {
         }
     }
 
+    /// A pipe that must not be read after the event.
+    struct EndsWithTheEvent(&'static [u8]);
+
+    impl Read for EndsWithTheEvent {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(!self.0.is_empty(), "waits for more input");
+            self.0.read(buf)
+        }
+    }
+
     #[test]
     fn does_not_wait_for_the_pipe_to_close() {
-        let start = Instant::now();
-        let event = Event::read(BufReader::new(NeverClosed(b"{\"a\":{\"b\":[1]}}")));
+        let event = Event::read(BufReader::new(EndsWithTheEvent(b"{\"a\":{\"b\":[1]}}")));
         assert!(event.value.unwrap().is_some());
-        assert!(start.elapsed() < REST_TIMEOUT);
 
+        let start = Instant::now();
         let event = Event::read(BufReader::new(NeverClosed(
             b"{\"cwd\":\"C:\\Users\\jo\",\"tool_name\":\"Bash\"}",
         )));
         assert!(event.value.is_err());
         assert!(mentions_tool(&event.raw));
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 
     #[test]
