@@ -291,6 +291,26 @@ impl LLmProviderTrait for Codex {
         self.remove_notify()
     }
 
+    /// Adds the hooks next to the `notify` program. That one stays until the next
+    /// install, as it is all there is until the user approves the hooks.
+    fn refresh(&self) -> Result<bool> {
+        let has_notify = fs::read_to_string(&self.config_file)
+            .is_ok_and(|config| without_our_notify(&config).is_some());
+        if !has_notify {
+            return Ok(false);
+        }
+
+        let mut json = read_json(&self.hooks_file)?.unwrap_or_else(|| json!({}));
+        let mut changed = false;
+        for hook_type in CODEX_HOOKS {
+            changed |= self.install_into(hook_type, &mut json)?;
+        }
+        if changed {
+            write_json(&self.hooks_file, &json)?;
+        }
+        Ok(changed)
+    }
+
     fn list(&self) -> Result<Vec<HookEntry>> {
         let mut entries = Vec::new();
 

@@ -164,6 +164,30 @@ fn test_plugin_exports_one_object_for_every_version() {
 }
 
 #[test]
+fn test_refresh_updates_only_our_installed_plugin() {
+    let dir = TempDir::new().unwrap();
+    let opencode = make_opencode(&dir);
+
+    assert!(!opencode.refresh().unwrap());
+    assert!(!opencode.plugin_file().exists());
+
+    write_foreign_plugin(&opencode);
+    assert!(!opencode.refresh().unwrap());
+    std::fs::remove_file(opencode.plugin_file()).unwrap();
+
+    opencode.install("plugin").unwrap();
+    assert!(!opencode.refresh().unwrap());
+
+    let old = format!("// @{PROJECT_NAME}-plugin\nexport const plugin = async () => ({{}});\n");
+    std::fs::write(opencode.plugin_file(), old).unwrap();
+    assert!(opencode.refresh().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(opencode.plugin_file()).unwrap(),
+        opencode.render_plugin().unwrap()
+    );
+}
+
+#[test]
 fn test_host_version() {
     for (output, too_old) in [
         ("1.19.6\n", false),

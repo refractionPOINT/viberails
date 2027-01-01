@@ -237,6 +237,13 @@ pub trait LLmProviderTrait: Display {
     fn uninstall(&self, hook_type: &str) -> Result<()>;
     fn list(&self) -> Result<Vec<HookEntry>>;
 
+    /// Updates what an earlier version installed, if it is installed and does not
+    /// work as it should, and returns whether it did. The user did not ask for
+    /// it, so it must not extend what viberails sees, nor touch a repository.
+    fn refresh(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     fn write_answer(&self, writer: &mut BufWriter<Stdout>, answer: HookAnswer) -> Result<()> {
         match answer.decision {
             HookDecision::Approve => {

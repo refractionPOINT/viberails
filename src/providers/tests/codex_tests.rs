@@ -188,6 +188,29 @@ fn test_install_and_uninstall_remove_the_old_notify() {
     assert!(codex.list().unwrap().is_empty());
 }
 
+#[test]
+fn test_refresh_adds_the_hooks_of_an_earlier_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let codex = make_codex(dir.path());
+    let config = dir.path().join("config.toml");
+
+    // Not installed: nothing to update
+    assert!(!codex.refresh().unwrap());
+    fs::write(&config, "notify = [\"other\"]\n").unwrap();
+    assert!(!codex.refresh().unwrap());
+    assert!(codex.list().unwrap().is_empty());
+
+    let old = format!("notify = [\"/usr/bin/{EXECUTABLE_NAME}\", \"codex-callback\"]\n");
+    fs::write(&config, &old).unwrap();
+    assert!(codex.refresh().unwrap());
+    assert!(!codex.refresh().unwrap());
+
+    let json = read(&dir.path().join("hooks.json"));
+    assert_eq!(json["hooks"].as_object().unwrap().len(), CODEX_HOOKS.len());
+    // Still the only thing that runs until the hooks are approved
+    assert_eq!(fs::read_to_string(&config).unwrap(), old);
+}
+
 // Events
 
 #[test]

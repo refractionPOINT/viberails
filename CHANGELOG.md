@@ -80,6 +80,11 @@ All notable changes to viberails will be documented in this file.
   its log: no tool call was checked. The plugin now works in both, from OpenCode 1.3.4 on,
   and `install` refuses older versions, which fail to start with it.
 
+- **The fixes for Codex, OpenCode and OpenClaw reach existing installations.** An upgrade only
+  replaced the binary, and left the files in the AI tools as they were. The first run of a new
+  version now updates those that are installed. It does not for GitHub Copilot CLI: run
+  `viberails install` again there, since the new hooks apply to all your repositories.
+
 - **An unresponsive cloud no longer holds up every tool call.** Each call waited 10 seconds.
   The wait is now 5 seconds, and after two calls in a row without an answer the cloud is left
   alone for 30 seconds: tool calls are then allowed or blocked at once, depending on `fail_open`.

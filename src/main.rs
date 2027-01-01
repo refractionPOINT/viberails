@@ -12,7 +12,8 @@ use viberails::{
     ConfigureArgs, JoinTeamArgs, Logging, LoginArgs, MenuAction, PROJECT_NAME, PROJECT_VERSION,
     Providers, UpgradeResult, clean_debug_logs, codex_hook, configure, get_debug_log_path,
     get_menu_options, hook, install, is_authorized, is_auto_upgrade_enabled, is_browser_available,
-    join_team, list, login, open_browser, poll_upgrade, poll_upgrade_from_hook, set_debug_mode, show_configuration,
+    join_team, list, login, open_browser, poll_upgrade, poll_upgrade_from_hook, refresh_hooks, set_debug_mode,
+    show_configuration,
     tui::{MessageStyle, message_prompt, select_prompt, select_prompt_with_shortcuts, text_prompt},
     uninstall_all, uninstall_hooks, upgrade,
 };
@@ -371,6 +372,37 @@ fn show_menu() -> (bool, Result<()>) {
     }
 }
 
+/// Updates the integrations of an earlier version, and then viberails itself.
+///
+/// Hook callbacks must exit quickly since the AI tool waits for them, so they
+/// only ever start the upgrade in the background.
+fn keep_up_to_date(is_callback: bool) {
+    match refresh_hooks() {
+        Ok(updated) if !updated.is_empty() && !is_callback => {
+            eprintln!(
+                "Updated the {PROJECT_NAME} hooks of {}. Restart these tools, and see \
+                 `/hooks` in Codex: it does not run new hooks until you approve them.",
+                updated.join(", ")
+            );
+        }
+        Ok(_) => {}
+        Err(e) => warn!("unable to update the hooks: {e:#}"),
+    }
+
+    if !is_auto_upgrade_enabled() {
+        return;
+    }
+
+    let polled = if is_callback {
+        poll_upgrade_from_hook()
+    } else {
+        poll_upgrade()
+    };
+    if let Err(e) = polled {
+        warn!("upgrade failure: {e}");
+    }
+}
+
 fn main() -> Result<()> {
     let args = UserArgs::parse();
 
@@ -477,22 +509,9 @@ fn main() -> Result<()> {
         Some(Command::CopilotCallback) => hook(Providers::Copilot),
     };
 
-    //
-    // This'll try to upgrade every x hours on exit (if enabled).
-    // Hook callbacks must exit quickly since the AI tool waits for them, so they
-    // only ever start the check in the background.
     // Skip after uninstall-all - would undo the cleanup by re-downloading the binary.
-    //
-    if !is_uninstall_all && is_auto_upgrade_enabled() {
-        let polled = if is_callback {
-            poll_upgrade_from_hook()
-        } else {
-            poll_upgrade()
-        };
-
-        if let Err(e) = polled {
-            warn!("upgrade failure: {e}");
-        }
+    if !is_uninstall_all {
+        keep_up_to_date(is_callback);
     }
 
     ret

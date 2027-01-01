@@ -198,6 +198,27 @@ fn test_plugin_is_loaded_when_the_gateway_starts() {
 }
 
 #[test]
+fn test_refresh_updates_only_an_installed_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let openclaw = make_openclaw("/usr/bin/viberails");
+    let plugin = dir.path().join("extensions").join(PROJECT_NAME);
+
+    assert!(!openclaw.refresh_plugin_files(dir.path()).unwrap());
+    assert!(!plugin.exists());
+
+    std::fs::create_dir_all(&plugin).unwrap();
+    let manifest = plugin.join("openclaw.plugin.json");
+    std::fs::write(&manifest, r#"{"id":"viberails"}"#).unwrap();
+    assert!(openclaw.refresh_plugin_files(dir.path()).unwrap());
+    assert!(!openclaw.refresh_plugin_files(dir.path()).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(&manifest).unwrap(),
+        OpenClaw::generate_plugin_manifest()
+    );
+    assert!(plugin.join("index.ts").exists());
+}
+
+#[test]
 fn test_generate_plugin_manifest_contains_required_fields() {
     let manifest = OpenClaw::generate_plugin_manifest();
 

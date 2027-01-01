@@ -187,6 +187,7 @@ impl Sandbox {
             .env("VIBERAILS_CONFIG_DIR", self.root.join("config"))
             .env("VIBERAILS_DATA_DIR", self.root.join("data"))
             .env("VIBERAILS_BIN_DIR", self.root.join("bin"))
+            .env("CODEX_HOME", self.root.join("home").join(".codex"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -775,4 +776,37 @@ fn hook_does_not_check_when_auto_upgrade_is_off() {
     assert_success(&sandbox.run_installed(&["claude-callback"], &line(&tool_use())));
 
     assert!(sandbox.upgrade_state().is_none());
+}
+
+// ---- integrations installed by an earlier version ----
+
+#[test]
+fn first_hook_of_a_new_version_updates_the_installed_integrations() {
+    let cloud = MockCloud::start(200, r#"{"success":true}"#);
+    let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+    let codex = sandbox.root.join("home").join(".codex");
+    let hooks = codex.join("hooks.json");
+    std::fs::create_dir_all(&codex).expect("create codex dir");
+    std::fs::write(
+        codex.join("config.toml"),
+        format!(
+            "notify = ['/old/viberails{}', 'codex-callback']\n",
+            std::env::consts::EXE_SUFFIX
+        ),
+    )
+    .expect("write codex config");
+
+    // A binary that is not the installed one leaves the tools alone.
+    assert_success(&sandbox.run(&["claude-callback"], &line(&tool_use())));
+    assert!(!hooks.exists());
+
+    let out = sandbox.run_installed(&["claude-callback"], &line(&tool_use()));
+    assert_success(&out);
+    assert_eq!(stdout(&out), "");
+    assert!(hooks.exists());
+
+    // Once per version: what the user removes afterwards stays removed.
+    std::fs::remove_file(&hooks).expect("remove hooks");
+    assert_success(&sandbox.run_installed(&["claude-callback"], &line(&tool_use())));
+    assert!(!hooks.exists());
 }

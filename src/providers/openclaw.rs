@@ -341,6 +341,21 @@ export default {{
         Ok(())
     }
 
+    /// Rewrite the plugin files if they are there and not the current ones.
+    pub(crate) fn refresh_plugin_files(&self, install_dir: &std::path::Path) -> Result<bool> {
+        let plugin_dir = Self::plugin_dir(install_dir);
+        let Ok(manifest) = fs::read_to_string(plugin_dir.join("openclaw.plugin.json")) else {
+            return Ok(false);
+        };
+        let index = fs::read_to_string(plugin_dir.join("index.ts")).unwrap_or_default();
+        if manifest == Self::generate_plugin_manifest() && index == self.generate_plugin_index() {
+            return Ok(false);
+        }
+
+        self.install_plugin_files(install_dir)?;
+        Ok(true)
+    }
+
     /// Enable the plugin in the config file.
     /// Plugins are registered under "plugins.entries" in the config.
     fn enable_in_config(config_file: &std::path::Path) -> Result<()> {
@@ -582,6 +597,13 @@ impl LLmProviderTrait for OpenClaw {
         Self::disable_in_config(&config_file)?;
 
         Ok(())
+    }
+
+    fn refresh(&self) -> Result<bool> {
+        match OpenClawDiscovery::openclaw_paths() {
+            Some((install_dir, _)) => self.refresh_plugin_files(&install_dir),
+            None => Ok(false),
+        }
     }
 
     fn list(&self) -> Result<Vec<HookEntry>> {

@@ -445,6 +445,17 @@ impl LLmProviderTrait for OpenCode {
         safe_remove_file(&self.plugin_file)
     }
 
+    fn refresh(&self) -> Result<bool> {
+        let outdated = match self.read_our_plugin() {
+            Some(contents) => contents != self.render_plugin()?,
+            None => false,
+        };
+        if outdated {
+            self.install("plugin")?;
+        }
+        Ok(outdated)
+    }
+
     fn list(&self) -> Result<Vec<HookEntry>> {
         let Some(contents) = self.read_our_plugin() else {
             return Ok(Vec::new());

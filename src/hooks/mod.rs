@@ -10,5 +10,8 @@ pub use install::install_binary;
 pub use install::uninstall_all;
 pub use install::uninstall_hooks;
 
+mod refresh;
+pub use refresh::refresh_hooks;
+
 mod list;
 pub use list::list;
