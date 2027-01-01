@@ -1,6 +1,10 @@
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use crate::tui::{ConfigEntry, ConfigView};
 use anyhow::{Context, Result};
@@ -11,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     PROJECT_NAME,
-    common::project_config_dir,
+    common::{project_config_dir, project_config_dir_path},
     hooks::{binary_location, install_binary},
     providers::write_text,
 };
@@ -242,8 +246,13 @@ impl Config {
     ///
     /// Returns: Loaded config or new default config if file doesn't exist
     pub fn load() -> Result<Self> {
-        let config_dir = project_config_dir()?;
-        let config_file = config_dir.join("config.json");
+        let config_file = config_file()?;
+
+        // Creates the directory, or makes it private. It can be used as it is when
+        // it is read-only, or belongs to an administrator.
+        if let Err(e) = project_config_dir() {
+            warn!("{e:#}");
+        }
 
         debug!("Loading config from {}", config_file.display());
 
@@ -325,6 +334,10 @@ pub(crate) fn fix_config_file_permissions(_path: &std::path::Path) -> Result<()>
     Ok(())
 }
 
+fn config_file() -> Result<PathBuf> {
+    Ok(project_config_dir_path()?.join(CONFIG_FILE_NAME))
+}
+
 /// Whether a tool use that could not be checked must be blocked, for when the
 /// configuration may be the reason it could not be.
 ///
@@ -332,8 +345,8 @@ pub(crate) fn fix_config_file_permissions(_path: &std::path::Path) -> Result<()>
 /// `fail_open` is visibly something other than `true`.
 #[must_use]
 pub fn blocks_unchecked_tools() -> bool {
-    project_config_dir()
-        .and_then(|dir| read_config(&dir.join(CONFIG_FILE_NAME)))
+    config_file()
+        .and_then(|file| read_config(&file))
         .is_ok_and(|content| blocks_unchecked_tools_in(&content))
 }
 
@@ -372,6 +385,7 @@ pub(crate) fn blocks_unchecked_tools_in(content: &str) -> bool {
     }
 
     visible_setting(content, "fail_open") == Some(false)
+        && visible_setting(content, "audit_tool_use") != Some(false)
 }
 
 /// Reads the debug flag from config without triggering permission fixes.
@@ -576,8 +590,8 @@ pub fn is_auto_upgrade_enabled() -> bool {
 
     // Default to enabled if config can't be loaded, unless it was visibly turned
     // off: a mistake elsewhere in the file must not replace a pinned version.
-    project_config_dir()
-        .and_then(|dir| read_config(&dir.join(CONFIG_FILE_NAME)))
+    config_file()
+        .and_then(|file| read_config(&file))
         .map_or(true, |content| {
             visible_setting(&content, "auto_upgrade") != Some(false)
         })

@@ -190,6 +190,10 @@ fn test_blocks_unchecked_tools() {
         ("{\"user\": {\n  \"fail_open\" : false,\n}", true),
         (r#"{"user":{"fail_open":"false"}}"#, true),
         ("{\"user\": {\n  \"fail_open\": true,\n}", false),
+        (
+            r#"{"user":{"fail_open":false,"audit_tool_use":false,}}"#,
+            false,
+        ),
         ("", false),
     ] {
         assert_eq!(blocks_unchecked_tools_in(content), expected, "{content}");

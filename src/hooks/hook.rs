@@ -1,4 +1,7 @@
-use std::{io::BufWriter, time::Instant};
+use std::{
+    io::{BufReader, BufWriter},
+    time::Instant,
+};
 
 use anyhow::{Context, Result, bail};
 use log::{debug, error, info, warn};
@@ -28,7 +31,7 @@ pub fn hook(provider: Providers) -> Result<()> {
     let handler = handler(provider)?;
 
     debug!("Hook waiting for input on stdin");
-    let event = Event::read(std::io::stdin().lock());
+    let event = Event::read(BufReader::new(std::io::stdin()));
 
     let (is_tool_use, ret) = match event.value {
         Ok(None) => {
@@ -40,11 +43,7 @@ pub fn hook(provider: Providers) -> Result<()> {
             handler.is_tool_use(&value),
             handle(provider, handler.as_ref(), value),
         ),
-        // What it is only matters when it may have to be blocked
-        Err(e) => (
-            blocks_unchecked_tools() && mentions_tool(event.raw, std::io::stdin().lock()),
-            Err(e),
-        ),
+        Err(e) => (mentions_tool(&event.raw), Err(e)),
     };
 
     let Err(e) = ret else {

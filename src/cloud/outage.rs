@@ -83,7 +83,9 @@ impl Outage {
             return;
         }
 
-        let state = after_failure(&load(file).unwrap_or_default(), now());
+        let now = now();
+        let started = now.saturating_sub(elapsed.as_secs());
+        let state = after_failure(load(file).unwrap_or_default(), started, now);
         warn!("The cloud did not respond ({} in a row)", state.failures);
         let written = serde_json::to_string(&state)
             .map_err(anyhow::Error::from)
@@ -116,12 +118,23 @@ fn pause_left(state: &State, now: u64) -> u64 {
         .map_or(0, |age| PAUSE_SECS.saturating_sub(age))
 }
 
-fn after_failure(previous: &State, now: u64) -> State {
-    let same_outage = now
-        .checked_sub(previous.last_failure)
-        .is_some_and(|age| age <= FORGET_SECS);
+fn after_failure(previous: State, started: u64, now: u64) -> State {
+    let Some(age) = now.checked_sub(previous.last_failure) else {
+        // Dated in the future
+        return State {
+            failures: 1,
+            last_failure: now,
+        };
+    };
+
+    // AI tools run several tools at once. Requests that waited at the same time
+    // saw the same moment of the cloud, so together they are one failure.
+    if started < previous.last_failure {
+        return previous;
+    }
+
     State {
-        failures: if same_outage {
+        failures: if age <= FORGET_SECS {
             previous.failures.saturating_add(1)
         } else {
             1
@@ -162,13 +175,22 @@ mod tests {
 
     #[test]
     fn failures_far_apart_are_not_in_a_row() {
-        assert_eq!(after_failure(&state(1, NOW - 5), NOW).failures, 2);
-        assert_eq!(
-            after_failure(&state(1, NOW - FORGET_SECS - 1), NOW).failures,
-            1
-        );
-        assert_eq!(after_failure(&state(5, NOW + 60), NOW).failures, 1);
-        assert_eq!(after_failure(&State::default(), NOW).failures, 1);
+        let failures = |previous| after_failure(previous, NOW - 5, NOW).failures;
+        assert_eq!(failures(state(1, NOW - 5)), 2);
+        assert_eq!(failures(state(1, NOW - FORGET_SECS - 1)), 1);
+        assert_eq!(failures(state(5, NOW + 60)), 1);
+        assert_eq!(failures(State::default()), 1);
+    }
+
+    #[test]
+    fn requests_that_waited_at_the_same_time_are_one_failure() {
+        let first = after_failure(State::default(), NOW - 5, NOW);
+        let second = after_failure(first, NOW - 5, NOW);
+        let third = after_failure(second, NOW - 3, NOW + 2);
+        assert_eq!((third.failures, third.last_failure), (1, NOW));
+
+        // This one started after the first failure
+        assert_eq!(after_failure(third, NOW + 1, NOW + 6).failures, 2);
     }
 
     #[test]
@@ -184,6 +206,10 @@ mod tests {
 
         outage.record(false, Duration::from_secs(5));
         assert!(outage.check().is_ok());
+
+        // As if that was 10 seconds ago
+        let earlier = serde_json::to_string(&state(1, now() - 10)).unwrap();
+        fs::write(outage.file.as_deref().unwrap(), earlier).unwrap();
         outage.record(false, Duration::from_secs(5));
         assert!(outage.check().is_err());
 
