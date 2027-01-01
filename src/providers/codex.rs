@@ -1,18 +1,23 @@
 use std::fmt::Display;
-use std::{fs, io::Write, path::PathBuf};
+use std::path::{Path, PathBuf};
+use std::{fs, io::ErrorKind};
 
 use anyhow::{Context, Result, anyhow};
 use log::{info, warn};
-use toml::{Table, Value};
+use serde_json::{Value, json};
+use toml::de::{DeTable, DeValue};
 
-use crate::common::EXECUTABLE_NAME;
+use crate::common::{EXECUTABLE_NAME, PROJECT_NAME};
 use crate::hooks::binary_location;
 use crate::providers::discovery::{DiscoveryResult, ProviderDiscovery, ProviderFactory};
+use crate::providers::hook_file::{read_json, sh_command, write_json, write_text};
 use crate::providers::{HookEntry, LLmProviderTrait};
 
-/// Codex uses a notification hook system, not traditional pre/post hooks
-/// The notify command receives JSON payloads for various events
-pub const CODEX_HOOKS: &[&str] = &["notify"];
+/// Supported hooks for Codex CLI
+/// Based on <https://developers.openai.com/codex/hooks>
+pub const CODEX_HOOKS: &[&str] = &["PreToolUse", "UserPromptSubmit", "Stop"];
+
+const CALLBACK: &str = "codex-callback";
 
 /// Discovery implementation for `OpenAI` Codex CLI.
 pub struct CodexDiscovery;
@@ -57,6 +62,13 @@ impl ProviderDiscovery for CodexDiscovery {
     fn supported_hooks(&self) -> &'static [&'static str] {
         CODEX_HOOKS
     }
+
+    fn after_install(&self) -> Option<&'static str> {
+        Some(
+            "Codex does not run new hooks until you approve them: start codex, enter /hooks, and \
+             trust the viberails ones.",
+        )
+    }
 }
 
 impl ProviderFactory for CodexDiscovery {
@@ -66,7 +78,10 @@ impl ProviderFactory for CodexDiscovery {
 }
 
 pub struct Codex {
-    program_path: String,
+    command_line: String,
+    hooks_file: PathBuf,
+    /// Where earlier versions installed: a program that Codex only runs at the
+    /// end of a turn, when there is nothing left to block.
     config_file: PathBuf,
 }
 
@@ -79,98 +94,161 @@ impl Codex {
         Self::with_custom_path(exe)
     }
 
-    pub fn with_custom_path<P: AsRef<std::path::Path>>(program: P) -> Result<Self> {
+    pub fn with_custom_path<P: AsRef<Path>>(program: P) -> Result<Self> {
         let codex_dir = CodexDiscovery::codex_dir()
             .ok_or_else(|| anyhow!("Unable to determine Codex config directory"))?;
-
-        let config_file = codex_dir.join("config.toml");
-        let program_path = program.as_ref().display().to_string();
-
-        Ok(Self {
-            program_path,
-            config_file,
-        })
+        Ok(Self::with_codex_dir(program, &codex_dir))
     }
 
-    /// Ensure the config file exists, creating it with minimal content if needed.
-    fn ensure_config_exists(&self) -> Result<()> {
-        if let Some(parent) = self.config_file.parent()
-            && !parent.exists()
-        {
-            fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "Unable to create Codex config directory at {}",
-                    parent.display()
-                )
-            })?;
+    pub(crate) fn with_codex_dir<P: AsRef<Path>>(program: P, codex_dir: &Path) -> Self {
+        Self {
+            command_line: command_line(program.as_ref()),
+            hooks_file: codex_dir.join("hooks.json"),
+            config_file: codex_dir.join("config.toml"),
         }
-
-        if !self.config_file.exists() {
-            fs::write(&self.config_file, "# Codex CLI configuration\n").with_context(|| {
-                format!(
-                    "Unable to create Codex config file at {}",
-                    self.config_file.display()
-                )
-            })?;
-        }
-
-        Ok(())
     }
 
-    #[allow(clippy::unnecessary_wraps)]
-    pub(crate) fn install_into(&self, _hook_type: &str, toml: &mut Table) -> Result<()> {
-        // Codex uses `notify = ["command", "arg1", "arg2"]` format
-        let notify_entry = toml.get("notify");
+    /// Adds our hook, and returns whether that changed anything.
+    ///
+    /// Codex asks the user to approve each hook, and remembers it by its position
+    /// and content. So ours goes last, where it does not move the others, and is
+    /// left alone when it is already there.
+    pub(crate) fn install_into(&self, hook_type: &str, json: &mut Value) -> Result<bool> {
+        let groups = json
+            .as_object_mut()
+            .ok_or_else(|| {
+                anyhow!(
+                    "Expected root of {} to be a JSON object",
+                    self.hooks_file.display()
+                )
+            })?
+            .entry("hooks")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| {
+                anyhow!(
+                    "Expected 'hooks' field in {} to be an object",
+                    self.hooks_file.display()
+                )
+            })?
+            .entry(hook_type)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| {
+                anyhow!(
+                    "Expected 'hooks.{hook_type}' field in {} to be an array",
+                    self.hooks_file.display()
+                )
+            })?;
 
-        if let Some(existing) = notify_entry {
-            // Check if it's an array and if our command is already there
-            if let Some(arr) = existing.as_array()
-                && arr.first().and_then(|v| v.as_str()) == Some(&self.program_path)
-            {
-                warn!(
-                    "notify hook already exists in {}",
-                    self.config_file.display()
-                );
-                return Ok(());
+        let hook = json!({ "type": "command", "command": self.command_line, "timeout": 30 });
+
+        // At most one: the binary may have moved since it was installed
+        let ours = groups
+            .iter_mut()
+            .filter_map(|group| group.get_mut("hooks")?.as_array_mut())
+            .flatten()
+            .find(|h| is_our_hook(h));
+        if let Some(ours) = ours {
+            let changed = *ours != hook;
+            *ours = hook;
+            return Ok(changed);
+        }
+
+        groups.push(json!({ "hooks": [hook] }));
+        Ok(true)
+    }
+
+    /// Removes the `notify` program of earlier versions from `config.toml`.
+    fn remove_notify(&self) -> Result<()> {
+        let config = match fs::read_to_string(&self.config_file) {
+            Ok(config) => config,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Unable to read {}", self.config_file.display()));
             }
-            // If there's an existing notify that's not ours, we can't just overwrite it
-            // Log a warning but proceed (user might want to backup their existing config)
-            warn!(
-                "Existing notify config found in {}. It will be replaced.",
-                self.config_file.display()
-            );
+        };
+        let Some(without) = without_our_notify(&config) else {
+            return Ok(());
+        };
+        info!("Removing notify from {}", self.config_file.display());
+        write_text(&self.config_file, &without)
+    }
+}
+
+/// Codex runs the command with `cmd.exe` on Windows, and with the user's shell
+/// everywhere else.
+fn command_line(program: &Path) -> String {
+    if cfg!(windows) {
+        let program = program.display().to_string();
+        if program.contains(' ') {
+            format!("\"{program}\" {CALLBACK}")
+        } else {
+            format!("{program} {CALLBACK}")
         }
+    } else {
+        sh_command(program, CALLBACK)
+    }
+}
 
-        // Set notify to our command as separate array elements
-        toml.insert(
-            "notify".to_string(),
-            Value::Array(vec![
-                Value::String(self.program_path.clone()),
-                Value::String("codex-callback".to_string()),
-            ]),
-        );
+fn is_our_hook(hook: &Value) -> bool {
+    hook.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|cmd| cmd.contains(PROJECT_NAME) && cmd.ends_with(CALLBACK))
+}
 
-        Ok(())
+/// Removes our hook for an event, and returns whether there was one.
+pub(crate) fn uninstall_from(hook_type: &str, json: &mut Value) -> bool {
+    let Some(events) = json.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let Some(groups) = events.get_mut(hook_type).and_then(Value::as_array_mut) else {
+        return false;
+    };
+
+    let mut removed = false;
+    groups.retain_mut(|group| {
+        let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let before = hooks.len();
+        hooks.retain(|h| !is_our_hook(h));
+        if hooks.len() == before {
+            return true;
+        }
+        removed = true;
+        !hooks.is_empty()
+    });
+    if removed && groups.is_empty() {
+        events.remove(hook_type);
+    }
+    removed
+}
+
+/// Returns the configuration without its `notify` line, if that is ours. The rest
+/// is the user's file, and keeps its comments and its layout.
+pub(crate) fn without_our_notify(config: &str) -> Option<String> {
+    let table = DeTable::parse(config)
+        .inspect_err(|e| warn!("Unable to parse the Codex configuration: {e}"))
+        .ok()?;
+    let (key, value) = table.get_ref().get_key_value("notify")?;
+    let DeValue::Array(args) = value.get_ref() else {
+        return None;
+    };
+    let mut args = args.iter().map(|arg| arg.get_ref().as_str());
+    let is_ours = args.next()??.ends_with(EXECUTABLE_NAME) && args.next()?? == CALLBACK;
+    if !is_ours {
+        return None;
     }
 
-    pub(crate) fn uninstall_from(&self, _hook_type: &str, toml: &mut Table) {
-        let notify_entry = toml.get("notify");
-
-        // Check if notify entry contains our executable by matching EXECUTABLE_NAME
-        if let Some(existing) = notify_entry
-            && let Some(arr) = existing.as_array()
-            && let Some(cmd) = arr.first().and_then(|v| v.as_str())
-            && cmd
-                .split_whitespace()
-                .next()
-                .is_some_and(|exe| exe.ends_with(EXECUTABLE_NAME))
-        {
-            toml.remove("notify");
-            return;
-        }
-
-        warn!("notify hook not found in {}", self.config_file.display());
-    }
+    let before = config.get(..key.span().start)?;
+    let after = config.get(value.span().end..)?;
+    let before = before.rfind('\n').map_or("", |end| {
+        before.get(..=end).unwrap_or_default()
+    });
+    let after = after.split_once('\n').map_or("", |(_, rest)| rest);
+    Some(format!("{before}{after}"))
 }
 
 impl Display for Codex {
@@ -181,95 +259,90 @@ impl Display for Codex {
 
 impl LLmProviderTrait for Codex {
     fn install(&self, hook_type: &str) -> Result<()> {
-        info!("Installing {hook_type} in {}", self.config_file.display());
+        info!("Installing {hook_type} in {}", self.hooks_file.display());
 
-        self.ensure_config_exists()?;
+        let mut json = read_json(&self.hooks_file)?.unwrap_or_else(|| json!({}));
+        if self.install_into(hook_type, &mut json)? {
+            write_json(&self.hooks_file, &json)?;
+        }
 
-        let data = fs::read_to_string(&self.config_file)
-            .with_context(|| format!("Unable to read {}", self.config_file.display()))?;
-
-        let mut toml: Table = data
-            .parse()
-            .with_context(|| format!("Unable to parse TOML in {}", self.config_file.display()))?;
-
-        self.install_into(hook_type, &mut toml)
-            .with_context(|| format!("Unable to update {}", self.config_file.display()))?;
-
-        let toml_str = toml::to_string_pretty(&toml).context("Failed to serialize Codex config")?;
-
-        let mut fd = fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .create(true)
-            .open(&self.config_file)
-            .with_context(|| {
-                format!("Unable to open {} for writing", self.config_file.display())
-            })?;
-
-        fd.write_all(toml_str.as_bytes())
-            .with_context(|| format!("Failed to write to {}", self.config_file.display()))?;
-
-        Ok(())
+        self.remove_notify()
     }
 
     fn uninstall(&self, hook_type: &str) -> Result<()> {
         info!(
             "Uninstalling {hook_type} from {}",
-            self.config_file.display()
+            self.hooks_file.display()
         );
 
-        let data = fs::read_to_string(&self.config_file)
-            .with_context(|| format!("Unable to read {}", self.config_file.display()))?;
+        if let Some(mut json) = read_json(&self.hooks_file)?
+            && uninstall_from(hook_type, &mut json)
+        {
+            if json == json!({ "hooks": {} }) {
+                fs::remove_file(&self.hooks_file)
+                    .with_context(|| format!("Unable to remove {}", self.hooks_file.display()))?;
+            } else {
+                write_json(&self.hooks_file, &json)?;
+            }
+        } else {
+            warn!("No {hook_type} hook in {}", self.hooks_file.display());
+        }
 
-        let mut toml: Table = data
-            .parse()
-            .with_context(|| format!("Unable to parse TOML in {}", self.config_file.display()))?;
-
-        self.uninstall_from(hook_type, &mut toml);
-
-        let toml_str = toml::to_string_pretty(&toml).context("Failed to serialize Codex config")?;
-
-        let mut fd = fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .create(true)
-            .open(&self.config_file)
-            .with_context(|| {
-                format!("Unable to open {} for writing", self.config_file.display())
-            })?;
-
-        fd.write_all(toml_str.as_bytes())
-            .with_context(|| format!("Failed to write to {}", self.config_file.display()))?;
-
-        Ok(())
+        self.remove_notify()
     }
 
     fn list(&self) -> Result<Vec<HookEntry>> {
-        let data = fs::read_to_string(&self.config_file)
-            .with_context(|| format!("Unable to read {}", self.config_file.display()))?;
-
-        let toml: Table = data
-            .parse()
-            .with_context(|| format!("Unable to parse TOML in {}", self.config_file.display()))?;
-
         let mut entries = Vec::new();
 
-        if let Some(notify) = toml.get("notify")
-            && let Some(arr) = notify.as_array()
-            && !arr.is_empty()
+        let json = read_json(&self.hooks_file)?.unwrap_or_default();
+        for (hook_type, groups) in json
+            .get("hooks")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
         {
-            let command = arr
-                .iter()
-                .filter_map(|v| v.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
+            for group in groups.as_array().into_iter().flatten() {
+                let matcher = group.get("matcher").and_then(Value::as_str).unwrap_or("*");
+                for hook in group
+                    .get("hooks")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(command) = hook.get("command").and_then(Value::as_str) {
+                        entries.push(HookEntry {
+                            hook_type: hook_type.clone(),
+                            matcher: matcher.to_string(),
+                            command: command.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // The one of an earlier version, for uninstall to find it
+        if let Ok(config) = fs::read_to_string(&self.config_file)
+            && without_our_notify(&config).is_some()
+        {
             entries.push(HookEntry {
                 hook_type: "notify".to_string(),
                 matcher: "*".to_string(),
-                command,
+                command: self.command_line.clone(),
             });
         }
 
         Ok(entries)
+    }
+
+    /// Codex gives the response in the event, and does not document the format of
+    /// its transcripts.
+    fn enrich_stop_event(&self, mut value: Value) -> Value {
+        if let Some(response) = value.get("last_assistant_message").cloned()
+            && response.is_string()
+            && let Some(event) = value.as_object_mut()
+        {
+            event.insert("assistant_response".to_string(), response);
+        }
+        value
     }
 }

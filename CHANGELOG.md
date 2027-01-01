@@ -64,6 +64,14 @@ All notable changes to viberails will be documented in this file.
   - On Windows, the hooks now have the `powershell` command Copilot needs to run them.
   - A broken viberails setup no longer denies every Copilot command, unless `fail_open` is off.
 
+- **OpenAI Codex CLI commands can now be blocked.** viberails was installed as the `notify`
+  program, which Codex only runs at the end of a turn: nothing was ever checked beforehand.
+  It now uses Codex's hooks (`PreToolUse`, `UserPromptSubmit` and `Stop`) in
+  `~/.codex/hooks.json`.
+  - **Codex asks you to approve new hooks**: start `codex`, enter `/hooks` and trust them.
+  - `install` replaced a `notify` program you had set up, and dropped the comments of
+    `config.toml`. It now only removes its own `notify` line, and leaves the rest as it is.
+
 - **An unresponsive cloud no longer holds up every tool call.** Each call waited 10 seconds.
   The wait is now 5 seconds, and after two calls in a row without an answer the cloud is left
   alone for 30 seconds: tool calls are then allowed or blocked at once, depending on `fail_open`.

@@ -23,18 +23,21 @@ pub(crate) fn read_json(path: &Path) -> Result<Option<Value>> {
         .with_context(|| format!("Unable to parse JSON data in {}", path.display()))
 }
 
-/// Writes a JSON file in one step, so that a tool starting at the same time does
-/// not read half of it. Creates the directory if needed, and follows a link to
-/// the file rather than replacing it.
 pub(crate) fn write_json(path: &Path, json: &Value) -> Result<()> {
+    let mut content = serde_json::to_string_pretty(json).context("Failed to serialize hooks")?;
+    content.push('\n');
+    write_text(path, &content)
+}
+
+/// Writes a file in one step, so that a tool starting at the same time does not
+/// read half of it. Creates the directory if needed, and follows a link to the
+/// file rather than replacing it.
+pub(crate) fn write_text(path: &Path, content: &str) -> Result<()> {
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = target
         .parent()
         .with_context(|| format!("{} has no parent directory", target.display()))?;
     fs::create_dir_all(dir).with_context(|| format!("Unable to create {}", dir.display()))?;
-
-    let mut content = serde_json::to_string_pretty(json).context("Failed to serialize hooks")?;
-    content.push('\n');
 
     let mut temp = NamedTempFile::new_in(dir)
         .with_context(|| format!("Unable to create a file in {}", dir.display()))?;

@@ -653,7 +653,26 @@ fn empty_stdin_is_not_an_error() {
     assert_eq!(cloud.requests().len(), 0);
 }
 
-// ---- Codex: payload as an argument (codex_hook) ----
+// ---- Codex: hooks, and the notify program of earlier versions ----
+
+#[test]
+fn codex_tool_use_can_be_denied() {
+    let cloud = MockCloud::start(200, r#"{"success":false,"reason":"no"}"#);
+    let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+
+    let out = sandbox.run(&["codex-callback"], &line(&tool_use()));
+
+    assert_success(&out);
+    assert_eq!(
+        block_answer(&out),
+        json!({ "decision": "block", "reason": "Command blocked by policy. Reason: no" })
+    );
+    let body = cloud.requests()[0].json();
+    assert_eq!(body["meta_data"]["type"], "auth");
+    assert_eq!(body["meta_data"]["source"], "codex");
+    assert_eq!(body["auth"], tool_use());
+}
+
 
 #[test]
 fn codex_notification_is_sent_and_cloud_errors_do_not_fail_the_hook() {

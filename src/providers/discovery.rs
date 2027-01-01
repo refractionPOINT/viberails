@@ -39,6 +39,11 @@ pub trait ProviderDiscovery: Send + Sync {
 
     /// List of hook types this provider supports (e.g., `PreToolUse`, `UserPromptSubmit`)
     fn supported_hooks(&self) -> &'static [&'static str];
+
+    /// What the user still has to do after an install for the hooks to run, if anything.
+    fn after_install(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Trait for creating provider instances after discovery confirms availability.

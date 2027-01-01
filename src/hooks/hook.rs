@@ -10,7 +10,7 @@ use crate::{
     common::PROJECT_NAME,
     config::{Config, blocks_unchecked_tools},
     providers::{
-        HookAnswer, LLmProviderTrait, Providers, claudecode::ClaudeCode, copilot::Copilot, cursor::Cursor,
+        HookAnswer, LLmProviderTrait, Providers, claudecode::ClaudeCode, codex::Codex, copilot::Copilot, cursor::Cursor,
         gemini::Gemini, log_payload_structure, openclaw::OpenClaw, opencode::OpenCode,
     },
 };
@@ -70,7 +70,7 @@ fn handler(provider: Providers) -> Result<Box<dyn LLmProviderTrait>> {
         Providers::OpenCode => Box::new(OpenCode::new()?),
         Providers::OpenClaw => Box::new(OpenClaw::new()?),
         Providers::Copilot => Box::new(Copilot::new()?),
-        Providers::Codex => bail!("Codex requires payload argument, use codex_hook() instead"),
+        Providers::Codex => Box::new(Codex::new()?),
     })
 }
 
@@ -113,16 +113,21 @@ fn handle(provider: Providers, handler: &dyn LLmProviderTrait, value: Value) -> 
     handler.io(&cloud, &config, value)
 }
 
-/// Codex-specific hook that receives JSON payload as a command line argument
-/// (unlike other providers that read from stdin)
+/// Handles an event of Codex, whose hooks write it on stdin.
+///
+/// Earlier versions were installed as the `notify` program instead, which has the
+/// event as an argument, is not asked for an answer, and may still be in use.
 ///
 /// Parameters:
 ///   - payload: JSON string passed as command line argument from Codex
 ///
 /// Returns: Result indicating success or failure
-pub fn codex_hook(payload: &str) -> Result<()> {
+pub fn codex_hook(payload: Option<&str>) -> Result<()> {
+    let Some(payload) = payload else {
+        return hook(Providers::Codex);
+    };
+
     info!("{PROJECT_NAME} codex hook starting");
-    debug!("Codex receives payload via CLI argument (not stdin)");
 
     let config = Config::load()?;
     debug!(

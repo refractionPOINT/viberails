@@ -659,6 +659,13 @@ pub fn install(providers: Option<&str>) -> Result<()> {
         println!("\nHooks installed successfully! Your AI coding tools will now use viberails.");
     }
 
+    for note in selected_ids
+        .iter()
+        .filter_map(|id| registry.get(id)?.after_install())
+    {
+        println!("\n{} {note}", "[ACTION NEEDED]".yellow());
+    }
+
     Ok(())
 }
 

@@ -115,11 +115,15 @@ Viberails automatically detects which AI tools you have installed and lets you c
 
 Hooks are installed once per machine, in your home directory, and apply to every project.
 
+#### OpenAI Codex CLI: approve the hooks
+
+Codex does not run a hook until you approve it. After `viberails install`, start `codex`, enter `/hooks`, and trust the Viberails hooks. **Until then nothing is checked, and `codex exec` does not tell you so.** The hooks are in `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`).
+
 #### GitHub Copilot CLI: clean up older installs
 
 Viberails installs its Copilot hooks in `~/.copilot/hooks/viberails.json` (or `$COPILOT_HOME/hooks/viberails.json`), which needs Copilot CLI 1.0.21 or later.
 
-Versions before 1.0.10 wrote them to `.github/hooks/hooks.json` in the repository instead, with the path of one person's home directory. **If that file was committed, Copilot refuses every command of anyone who does not have Viberails at the same path**, Copilot's cloud agent included. To fix a repository, run `viberails install` from inside it: the old hooks are removed from the file, and hooks that are not from Viberails stay. Then commit the change.
+Earlier versions wrote them to `.github/hooks/hooks.json` in the repository instead, with the path of one person's home directory. **If that file was committed, Copilot refuses every command of anyone who does not have Viberails at the same path**, Copilot's cloud agent included. To fix a repository, run `viberails install` from inside it: the old hooks are removed from the file, and hooks that are not from Viberails stay. Then commit the change.
 
 #### OpenCode: plugin file
 

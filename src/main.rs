@@ -102,8 +102,9 @@ enum Command {
     /// `OpenAI` Codex callback
     #[command(hide = true)]
     CodexCallback {
-        /// JSON payload from Codex (passed as command line argument)
-        payload: String,
+        /// JSON payload of a `notify` program, which is what earlier versions
+        /// installed. Hooks have theirs on stdin.
+        payload: Option<String>,
     },
 
     /// `OpenCode` callback
@@ -470,7 +471,7 @@ fn main() -> Result<()> {
         Some(Command::ClaudeCallback) => hook(Providers::ClaudeCode),
         Some(Command::CursorCallback) => hook(Providers::Cursor),
         Some(Command::GeminiCallback) => hook(Providers::GeminiCli),
-        Some(Command::CodexCallback { payload }) => codex_hook(&payload),
+        Some(Command::CodexCallback { payload }) => codex_hook(payload.as_deref()),
         Some(Command::OpencodeCallback) => hook(Providers::OpenCode),
         Some(Command::OpenclawCallback) => hook(Providers::OpenClaw),
         Some(Command::CopilotCallback) => hook(Providers::Copilot),
