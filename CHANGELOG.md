@@ -49,6 +49,17 @@ All notable changes to viberails will be documented in this file.
   same version, and a newer build was replaced by an older release. Versions are now compared
   as versions. `viberails upgrade --force` still installs whatever is published.
 
+- **An unresponsive cloud no longer holds up every tool call.** Each call waited 10 seconds.
+  The wait is now 5 seconds, and after two calls in a row without an answer the cloud is left
+  alone for 30 seconds: tool calls are then allowed or blocked at once, depending on `fail_open`.
+- **`fail_open: false` now also holds when the setup is broken.** A missing team, an unusable
+  team URL, a damaged `config.json` or an unreadable event made the hook exit with an error,
+  which AI tools treat as "go ahead". The tool use is now blocked, with the cause.
+- A `config.json` with only some of the settings, as the README shows, is accepted. It was
+  rejected, which turned all checks off.
+- Events written on several lines are accepted.
+- The team URL, which contains the secret, is no longer part of an error message.
+
 - **OpenCode provider now works.** It was registered and offered in the installer, but
   installing it had no effect: nothing ever invoked `viberails opencode-callback`.
   - Wrote hooks into an `opencode.json` key (`plugins`, an object of `{enabled, command}`)

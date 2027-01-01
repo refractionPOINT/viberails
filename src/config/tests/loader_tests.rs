@@ -5,7 +5,7 @@ use tempfile::NamedTempFile;
 use crate::common::PROJECT_NAME;
 use crate::config::loader::LcOrg;
 
-use super::super::loader::{Config, UserConfig, parse_team_url};
+use super::super::loader::{Config, UserConfig, blocks_unchecked_tools_in, parse_team_url};
 
 #[test]
 fn test_user_config_default() {
@@ -124,14 +124,39 @@ fn test_config_load_existing_invalid_json() {
 
 #[test]
 fn test_config_load_existing_missing_fields() {
-    let json = r#"{"user": {}}"#;
+    // The README tells users to write a config with a single setting
+    let json = r#"{"user": {"auto_upgrade": false}}"#;
 
     let mut temp_file = NamedTempFile::new().unwrap();
     temp_file.write_all(json.as_bytes()).unwrap();
 
-    let result = Config::load_existing(temp_file.path());
+    let config = Config::load_existing(temp_file.path()).unwrap();
 
-    assert!(result.is_err());
+    assert!(!config.user.auto_upgrade);
+    assert!(config.user.fail_open);
+    assert!(config.user.audit_tool_use);
+    assert!(config.user.audit_prompts);
+    assert!(!config.install_id.is_empty());
+    assert!(!config.org.authorized());
+}
+
+#[test]
+fn test_blocks_unchecked_tools() {
+    for (content, expected) in [
+        (r#"{"user":{"fail_open":false}}"#, true),
+        (r#"{"user":{"fail_open":true}}"#, false),
+        (r#"{"user":{}}"#, false),
+        ("{}", false),
+        // Tool uses are not checked at all, so there is nothing to block
+        (r#"{"user":{"fail_open":false,"audit_tool_use":false}}"#, false),
+        // Not valid configurations
+        ("{\"user\": {\n  \"fail_open\" : false,\n}", true),
+        (r#"{"user":{"fail_open":"false"}}"#, true),
+        ("{\"user\": {\n  \"fail_open\": true,\n}", false),
+        ("", false),
+    ] {
+        assert_eq!(blocks_unchecked_tools_in(content), expected, "{content}");
+    }
 }
 
 #[test]

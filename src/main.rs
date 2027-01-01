@@ -394,7 +394,10 @@ fn main() -> Result<()> {
     let mut is_uninstall_all = matches!(args.command, Some(Command::UninstallAll { .. }));
 
     if is_callback {
-        init_callback_logging()?;
+        // Not being able to log is no reason to leave a tool use unchecked
+        if let Err(e) = init_callback_logging() {
+            eprintln!("{PROJECT_NAME}: unable to write logs: {e:#}");
+        }
     } else {
         init_logging(args.verbose)?;
     }

@@ -43,7 +43,7 @@ mod tests;
 // - tool_input, tool_name, tool_use_id: Claude Code format
 // - toolName: OpenClaw before_tool_call hook format (PR #6264)
 //   Note: "params" and "parameters" are not included as they're too generic
-const TOOL_HINTS: &[&str] = &["tool_input", "tool_name", "tool_use_id", "toolName"];
+pub(crate) const TOOL_HINTS: &[&str] = &["tool_input", "tool_name", "tool_use_id", "toolName"];
 
 // Hook event names that indicate the agent has finished responding
 // These hooks provide transcript_path but not the actual response content
@@ -344,35 +344,19 @@ pub trait LLmProviderTrait: Display {
 
         value
     }
-    fn io(&self, cloud: &CloudQuery, config: &Config) -> Result<()> {
-        //
-        // This'll fail if we're not authorized
-        //
+    /// Tell the AI tool that an event could not be handled, when the event does
+    /// not have to be blocked for that.
+    ///
+    /// An error makes the process exit with a status other than 0, which the
+    /// tools show to the user without blocking anything. Providers for which
+    /// that is not the case must override this.
+    fn report_failure(&self, error: anyhow::Error) -> Result<()> {
+        Err(error)
+    }
 
-        let stdin = std::io::stdin();
-        let stdout = std::io::stdout();
-
-        let mut reader = BufReader::new(stdin);
-        let mut writer = BufWriter::new(stdout);
-
-        let mut line = String::new();
-
-        debug!("Hook waiting for input on stdin");
-
-        // that's a fatal error
-        let len = reader
-            .read_line(&mut line)
-            .context("Unable to read from stdin")?;
-
-        debug!("Received {len} bytes from stdin");
-
-        if 0 == len {
-            // that's still successful, out input just got closed
-            warn!("EOF received, exiting hook");
-            return Ok(());
-        }
-
-        let value: Value = serde_json::from_str(&line).context("Unable to deserialize")?;
+    /// Handle one event, and write the answer on stdout.
+    fn io(&self, cloud: &CloudQuery, config: &Config, value: Value) -> Result<()> {
+        let mut writer = BufWriter::new(std::io::stdout());
 
         // Log the raw payload structure for debugging and format discovery
         // This helps understand provider-specific payload formats

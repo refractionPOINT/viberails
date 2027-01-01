@@ -5,7 +5,7 @@ use std::{fs, io::Write, path::Path};
 use crate::tui::{ConfigEntry, ConfigView};
 use anyhow::{Context, Result};
 use bon::Builder;
-use log::{debug, info};
+use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -42,18 +42,16 @@ pub struct JoinTeamArgs {
 
 #[derive(Serialize, Deserialize, Builder)]
 #[allow(clippy::struct_excessive_bools)]
+#[serde(default)]
 pub struct UserConfig {
     pub fail_open: bool,
     /// Send tool use events to cloud for authorization (default: true)
-    #[serde(default = "default_true")]
     #[builder(default = true)]
     pub audit_tool_use: bool,
     /// Send prompt/chat events to cloud for audit logging (default: true)
-    #[serde(default = "default_true")]
     #[builder(default = true)]
     pub audit_prompts: bool,
     /// Enable debug mode for verbose logging (default: false)
-    #[serde(default)]
     #[builder(default = false)]
     pub debug: bool,
     /// Enable automatic upgrade checks on exit (default: true).
@@ -63,16 +61,12 @@ pub struct UserConfig {
     ///
     /// Note: There is no CLI command to toggle this setting. To disable auto-upgrades,
     /// manually edit `~/.config/viberails/config.json` and set `"auto_upgrade": false`.
-    #[serde(default = "default_true")]
     #[builder(default = true)]
     pub auto_upgrade: bool,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LcOrg {
     pub oid: String,
     pub name: String,
@@ -98,11 +92,19 @@ impl Default for UserConfig {
     }
 }
 
+/// Settings that are left out have their default value.
 #[derive(Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default)]
     pub user: UserConfig,
+    #[serde(default = "new_install_id")]
     pub install_id: String,
+    #[serde(default)]
     pub org: LcOrg,
+}
+
+fn new_install_id() -> String {
+    Uuid::new_v4().to_string()
 }
 
 impl Config {
@@ -118,7 +120,7 @@ impl Config {
 
     fn create_new() -> Self {
         let user = UserConfig::default();
-        let install_id = Uuid::new_v4().to_string();
+        let install_id = new_install_id();
         let org = LcOrg::default();
 
         info!("install id: {install_id}");
@@ -235,7 +237,10 @@ impl Config {
             Ok(config) => {
                 debug!("Config loaded successfully from {}", config_file.display());
                 // Fix permissions on existing config files (lazy upgrade for old installations)
-                fix_config_file_permissions(&config_file)?;
+                // The settings were read, so not owning the file is no reason to ignore them
+                if let Err(e) = fix_config_file_permissions(&config_file) {
+                    warn!("{e:#}");
+                }
                 Ok(config)
             }
             Err(e) => {
@@ -299,6 +304,29 @@ pub(crate) fn fix_config_file_permissions(path: &std::path::Path) -> Result<()> 
 #[cfg(not(unix))]
 pub(crate) fn fix_config_file_permissions(_path: &std::path::Path) -> Result<()> {
     Ok(())
+}
+
+/// Whether a tool use that could not be checked must be blocked, for when the
+/// configuration may be the reason it could not be.
+///
+/// A configuration that cannot be parsed still counts as failing closed when its
+/// `fail_open` is visibly something other than `true`.
+#[must_use]
+pub fn blocks_unchecked_tools() -> bool {
+    project_config_dir()
+        .and_then(|dir| Ok(fs::read_to_string(dir.join(CONFIG_FILE_NAME))?))
+        .is_ok_and(|content| blocks_unchecked_tools_in(&content))
+}
+
+pub(crate) fn blocks_unchecked_tools_in(content: &str) -> bool {
+    if let Ok(config) = serde_json::from_str::<Config>(content) {
+        return config.user.audit_tool_use && !config.user.fail_open;
+    }
+
+    let compact: String = content.split_whitespace().collect();
+    compact
+        .split_once("\"fail_open\":")
+        .is_some_and(|(_, value)| !value.starts_with("true"))
 }
 
 /// Reads the debug flag from config without triggering permission fixes.

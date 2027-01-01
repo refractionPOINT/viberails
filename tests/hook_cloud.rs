@@ -431,19 +431,126 @@ fn unusable_hook_url_with_fail_open_lets_the_tool_run() {
     assert_eq!(stdout(&out), "");
 }
 
+/// The hook answered with a block saying that the tool use was not checked.
+fn assert_blocked_as_unchecked(out: &Output, cause: &str) {
+    assert_success(out);
+    let answer = block_answer(out);
+    assert_eq!(answer["decision"], "block");
+    let reason = answer["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("could not check this tool use") && reason.contains(cause),
+        "{reason}"
+    );
+    assert!(!reason.contains(SECRET), "block reason exposes the secret: {reason}");
+}
+
 #[test]
-fn unusable_hook_url_with_fail_closed_is_an_error() {
+fn unusable_hook_url_with_fail_closed_blocks() {
     let sandbox = Sandbox::new(&user(false), OID, "http://127.0.0.1:9/too-short");
 
     let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
 
-    assert!(!out.status.success(), "stdout: {}", stdout(&out));
-    assert!(
-        stderr(&out).contains("Unable to initialize Cloud API"),
-        "{}",
-        stderr(&out)
-    );
+    assert_blocked_as_unchecked(&out, "Unable to initialize Cloud API");
+}
+
+#[test]
+fn unauthorized_install_with_fail_closed_blocks() {
+    let sandbox = Sandbox::new(&user(false), "", "");
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert_blocked_as_unchecked(&out, "not authorized");
+}
+
+#[test]
+fn damaged_config_with_fail_closed_blocks_tools_only() {
+    let sandbox = Sandbox::new(&user(false), OID, &unreachable_hook_url());
+    let file = sandbox.root.join("config").join("config.json");
+    let config = std::fs::read_to_string(&file).expect("read config");
+    std::fs::write(&file, config.trim_end().trim_end_matches('}')).expect("damage config");
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+    assert_blocked_as_unchecked(&out, "Unable to deserialize configuration data");
+
+    // For a Stop event, a block would tell the agent to keep going.
+    let stop = json!({ "session_id": "s", "hook_event_name": "Stop" });
+    let out = sandbox.run(&["claude-callback"], &line(&stop));
+    assert!(!out.status.success());
     assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn unusable_event_with_fail_closed_blocks_if_it_is_a_tool_use() {
+    let cloud = MockCloud::start(200, r#"{"success":true}"#);
+    let sandbox = Sandbox::new(&user(false), OID, &cloud.hook_url());
+
+    let out = sandbox.run(&["claude-callback"], r#"{"tool_name":"Bash","tool_input":{"#);
+    assert_blocked_as_unchecked(&out, "Unable to read the hook event");
+
+    let out = sandbox.run(&["claude-callback"], r#"{"hook_event_name":"Stop","#);
+    assert!(!out.status.success());
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn event_on_several_lines_is_checked() {
+    let cloud = MockCloud::start(200, r#"{"success":false}"#);
+    let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+    let payload = serde_json::to_string_pretty(&tool_use()).expect("serialize payload");
+
+    let out = sandbox.run(&["claude-callback"], &payload);
+
+    assert_success(&out);
+    assert_eq!(block_answer(&out)["decision"], "block");
+    assert_eq!(cloud.requests()[0].json()["auth"], tool_use());
+}
+
+// ---- a cloud that accepts connections and never answers ----
+
+#[test]
+fn unresponsive_cloud_does_not_hold_up_every_tool_use() {
+    // Connections are completed by the system, and nothing ever answers them.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind unresponsive cloud");
+    let port = listener.local_addr().expect("address").port();
+    let url = format!("http://127.0.0.1:{port}/{OID}/viberails-adapter/{SECRET}");
+
+    for fail_open in [true, false] {
+        let sandbox = Sandbox::new(&user(fail_open), OID, &url);
+        // As if the previous tool use had already timed out.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        std::fs::write(
+            sandbox.root.join("data").join("cloud_outage.json"),
+            json!({ "failures": 1, "last_failure": now }).to_string(),
+        )
+        .expect("write outage state");
+
+        let start = Instant::now();
+        let first = sandbox.run(&["claude-callback"], &line(&tool_use()));
+        let waited = start.elapsed();
+        assert_success(&first);
+        assert!(
+            waited > Duration::from_secs(4) && waited < Duration::from_secs(9),
+            "waited {waited:?}"
+        );
+
+        let start = Instant::now();
+        let second = sandbox.run(&["claude-callback"], &line(&tool_use()));
+        let waited = start.elapsed();
+        assert_success(&second);
+        assert!(waited < Duration::from_secs(3), "waited {waited:?}");
+
+        if fail_open {
+            assert_eq!(stdout(&first), "");
+            assert_eq!(stdout(&second), "");
+        } else {
+            assert_eq!(block_answer(&first)["decision"], "block");
+            let reason = block_answer(&second)["reason"].to_string();
+            assert!(reason.contains("The cloud is not responding"), "{reason}");
+        }
+    }
 }
 
 #[test]

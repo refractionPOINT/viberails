@@ -40,7 +40,7 @@ AI coding assistants like Claude Code, Cursor, and Copilot are transforming how 
 - **Privacy Controls** - Choose what gets sent to the cloud:
     - Full audit (tool calls + prompts)
     - Tool authorization only (no prompts)
-    - Fully local operation
+    - Off (nothing is sent, and nothing is checked)
 
 - **Fail-Safe Design** - Configurable fail-open/fail-closed behavior ensures developers aren't blocked
 
@@ -175,26 +175,26 @@ viberails show-config
 ```
 
 This displays your current configuration including:
-- **Fail Open** - Whether tools are approved locally when cloud is unreachable (default: true)
+- **Fail Open** - Whether tools are allowed when they can't be checked, because the cloud is unreachable or the setup is broken (default: true). Turn it off to block them instead: `viberails configure --fail-open false`
 - **Audit Tool Use** - Send tool calls to cloud for authorization (default: true)
 - **Audit Prompts** - Send prompts/chat to cloud for audit logging (default: true)
 - **Organization** - Your team name and webhook URL
 - **Debug Mode** - Enable verbose logging for troubleshooting (default: disabled)
 - **Auto Upgrade** - Automatic background updates (default: enabled)
 
-Configuration can be modified by editing `~/.config/viberails/config.json`.
+Configuration can be modified with `viberails configure`, or by editing `config.json`:
+
+- **Linux:** `~/.config/viberails/config.json`
+- **macOS:** `~/Library/Application Support/viberails/config.json`
+- **Windows:** `%APPDATA%\viberails\config.json`
+
+### When the Cloud Does Not Respond
+
+Each tool call waits up to 5 seconds for an answer. After two calls in a row without one, Viberails stops asking for 30 seconds so that your assistant isn't slowed down by an outage. Until the cloud responds again, tool calls are allowed or blocked at once, depending on **Fail Open**.
 
 ### Disabling Auto-Upgrade
 
-Viberails automatically checks for and installs updates in the background. To disable this:
-
-```bash
-# Edit your config file
-# On Linux/macOS: ~/.config/viberails/config.json
-# On Windows: %APPDATA%\viberails\config.json
-```
-
-Set `auto_upgrade` to `false` in the `user` section:
+Viberails automatically checks for and installs updates in the background. To disable this, set `auto_upgrade` to `false` in the `user` section of `config.json` and leave the rest of the file as it is:
 
 ```json
 {
@@ -237,7 +237,7 @@ viberails debug
 # Use your AI coding tool - detailed logs will be captured
 # ...
 
-# View the logs
+# View the logs (on macOS: ~/Library/Application Support/viberails/debug/)
 ls ~/.local/share/viberails/debug/
 cat ~/.local/share/viberails/debug/debug-*.log
 

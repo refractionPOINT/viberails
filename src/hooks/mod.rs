@@ -1,3 +1,4 @@
+mod event;
 mod hook;
 pub use hook::{codex_hook, hook};
 
