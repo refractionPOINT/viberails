@@ -10,7 +10,7 @@ use toml::de::{DeTable, DeValue};
 use crate::common::{EXECUTABLE_NAME, PROJECT_NAME};
 use crate::hooks::binary_location;
 use crate::providers::discovery::{DiscoveryResult, ProviderDiscovery, ProviderFactory};
-use crate::providers::hook_file::{read_json, sh_command, write_json, write_text};
+use crate::providers::hook_file::{cmd_command, read_json, sh_command, write_json, write_text};
 use crate::providers::{HookEntry, LLmProviderTrait};
 
 /// Supported hooks for Codex CLI
@@ -181,12 +181,7 @@ impl Codex {
 /// everywhere else.
 fn command_line(program: &Path) -> String {
     if cfg!(windows) {
-        let program = program.display().to_string();
-        if program.contains(' ') {
-            format!("\"{program}\" {CALLBACK}")
-        } else {
-            format!("{program} {CALLBACK}")
-        }
+        cmd_command(program, CALLBACK)
     } else {
         sh_command(program, CALLBACK)
     }

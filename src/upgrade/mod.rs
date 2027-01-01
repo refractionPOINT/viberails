@@ -25,7 +25,10 @@ use poll::{
     spawn_upgrade_with_force,
 };
 
-use crate::{common::PROJECT_VERSION, hooks::binary_location};
+use crate::{
+    common::PROJECT_VERSION,
+    hooks::{binary_location, is_current_executable},
+};
 
 /// Upgrade result for user-facing output.
 pub enum UpgradeResult {
@@ -100,7 +103,7 @@ pub fn poll_upgrade_from_hook() -> Result<()> {
     }
 
     // Any other binary (a development build) would upgrade in this process.
-    if binary_location()? != env::current_exe()? {
+    if !is_current_executable(&binary_location()?) {
         return Ok(());
     }
 
@@ -140,10 +143,7 @@ pub fn upgrade(force: bool, verbose: bool) -> Result<UpgradeResult> {
 ///
 /// Returns: `UpgradeResult` indicating what happened, Err on failure
 fn upgrade_locked(force: bool, verbose: bool) -> Result<UpgradeResult> {
-    let bin_location = binary_location()?;
-    let bin_current = env::current_exe()?;
-
-    if bin_location == bin_current {
+    if is_current_executable(&binary_location()?) {
         // We can't upgrade ourselves, spawn from temporary location
         info!("spawning upgrade process");
         if verbose {

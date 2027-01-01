@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -354,4 +354,17 @@ fn test_install_into_fails_if_hook_type_not_array() {
 
     let result = copilot.install_into("preToolUse", &mut json);
     assert!(result.is_err());
+}
+
+#[test]
+fn test_old_hooks_are_looked_for_where_they_were_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let hooks = Path::new(".github").join("hooks").join("hooks.json");
+    let sub_dir = dir.path().join("src");
+
+    // Outside of a repository, it was the current directory
+    assert_eq!(Copilot::repo_hooks_file(&sub_dir), sub_dir.join(&hooks));
+
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    assert_eq!(Copilot::repo_hooks_file(&sub_dir), dir.path().join(&hooks));
 }

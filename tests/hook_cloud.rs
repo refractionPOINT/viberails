@@ -892,6 +892,25 @@ fn hook_does_not_check_when_auto_upgrade_is_off_in_a_damaged_config() {
     assert!(sandbox.upgrade_state().is_none());
 }
 
+/// The system may tell the running binary its path without the links in it.
+#[cfg(unix)]
+#[test]
+fn installation_reached_through_a_link_is_kept_up_to_date() {
+    let cloud = MockCloud::start(200, r#"{"success":true}"#);
+    let mut sandbox = Sandbox::new(&user_with_auto_upgrade(), OID, &cloud.hook_url());
+    sandbox.bin = sandbox.root.join("link");
+    std::os::unix::fs::symlink(sandbox.root.join("bin"), &sandbox.bin).expect("create link");
+
+    assert_success(&sandbox.run_installed(&["claude-callback"], &line(&tool_use())));
+    assert!(sandbox.upgrade_state().is_some());
+    assert!(sandbox.root.join("data").join("hooks_version").exists());
+
+    // Installing from there again must not remove the binary
+    let out = sandbox.run_installed(&["install", "--providers", "codex"], "");
+    assert_success(&out);
+    assert!(sandbox.installed_binary().exists());
+}
+
 // ---- integrations installed by an earlier version ----
 
 #[test]

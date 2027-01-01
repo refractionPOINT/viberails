@@ -82,8 +82,11 @@ All notable changes to viberails will be documented in this file.
 
 - **The fixes for Codex, OpenCode and OpenClaw reach existing installations.** An upgrade only
   replaced the binary, and left the files in the AI tools as they were. The first run of a new
-  version now updates those that are installed. It does not for GitHub Copilot CLI: run
-  `viberails install` again there, since the new hooks apply to all your repositories.
+  version now updates those that are installed, and tries again once an hour if one cannot be.
+  It does not for GitHub Copilot CLI: run `viberails install` again there, since the new hooks
+  apply to all your repositories.
+- **Installations in a home directory that is reached through a link are upgraded too.** On
+  Linux, running `viberails install` again there also removed the binary.
 
 - **An unresponsive cloud no longer holds up every tool call.** Each call waited 10 seconds.
   The wait is now 5 seconds, and after two calls in a row without an answer the cloud is left

@@ -1,7 +1,10 @@
 use std::fmt::Display;
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, anyhow};
 use log::{info, warn};
@@ -52,7 +55,22 @@ const MIN_VERSION: Version = Version::new(1, 3, 4);
 
 /// The version of the `opencode` in the path, if there is one that tells.
 fn host_version() -> Option<Version> {
-    let output = Command::new("opencode")
+    // On Windows, npm installs a script, which its bare name does not find
+    let names: &[&str] = if cfg!(windows) {
+        &["opencode", "opencode.cmd"]
+    } else {
+        &["opencode"]
+    };
+
+    let version = names.iter().find_map(|name| version_of(name.as_ref()));
+    if version.is_none() {
+        warn!("Unable to tell the version of OpenCode, assuming {MIN_VERSION} or later");
+    }
+    version
+}
+
+pub(crate) fn version_of(program: &Path) -> Option<Version> {
+    let output = Command::new(program)
         .arg("--version")
         .stdin(Stdio::null())
         .output()
@@ -69,7 +87,7 @@ pub(crate) fn parse_host_version(output: &str) -> Option<Version> {
 /// Whether the plugin would do harm in this version. Development builds have
 /// version 0.0.0, and are recent.
 pub(crate) fn is_too_old(version: &Version) -> bool {
-    version.major > 0 && *version < MIN_VERSION
+    (version.major, version.minor, version.patch) != (0, 0, 0) && *version < MIN_VERSION
 }
 
 /// Discovery implementation for `OpenCode`.

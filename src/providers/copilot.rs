@@ -108,8 +108,9 @@ impl Copilot {
         Ok(Self {
             program: program.as_ref().to_path_buf(),
             hooks_file,
-            repo_hooks_file: Self::find_git_root()
-                .map(|root| root.join(".github").join("hooks").join("hooks.json")),
+            repo_hooks_file: env::current_dir()
+                .ok()
+                .map(|dir| Self::repo_hooks_file(&dir)),
         })
     }
 
@@ -128,17 +129,18 @@ impl Copilot {
         }
     }
 
-    /// Find the git repository root by walking parent directories for a `.git` entry.
-    /// Returns None if not inside a git repository.
+    /// The file earlier versions installed in when they were run in `dir`: at the
+    /// root of the git repository, or in `dir` itself outside of one.
     ///
     /// `.git` may be a directory (normal repo) or a file (submodule / linked worktree);
     /// either one marks the working tree root, which is what we want.
-    fn find_git_root() -> Option<PathBuf> {
-        let start = env::current_dir().ok()?;
-        start
-            .ancestors()
+    pub(crate) fn repo_hooks_file(dir: &Path) -> PathBuf {
+        dir.ancestors()
             .find(|dir| dir.join(".git").exists())
-            .map(Path::to_path_buf)
+            .unwrap_or(dir)
+            .join(".github")
+            .join("hooks")
+            .join("hooks.json")
     }
 
     /// Our hook, for each shell Copilot may run it with.

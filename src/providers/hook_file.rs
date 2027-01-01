@@ -67,6 +67,21 @@ pub(crate) fn sh_command(program: &Path, callback: &str) -> String {
     }
 }
 
+/// The command that runs `program callback` in `cmd.exe`, started with the whole
+/// command in another pair of quotes, as Codex does.
+pub(crate) fn cmd_command(program: &Path, callback: &str) -> String {
+    let program = program.display().to_string();
+    // Such as `&` and `(`, which can be in the name of a user
+    let is_plain = program
+        .chars()
+        .all(|c| c.is_alphanumeric() || r"\/:._-+~".contains(c));
+    if is_plain {
+        format!("{program} {callback}")
+    } else {
+        format!("\"{program}\" {callback}")
+    }
+}
+
 /// The command that runs `program callback` in `PowerShell`.
 pub(crate) fn powershell_command(program: &Path, callback: &str) -> String {
     let program = program.display().to_string();
@@ -94,6 +109,46 @@ mod tests {
             powershell_command(special, "x-callback"),
             "& '/home/jo o''neil/bin/viberails' x-callback"
         );
+    }
+
+    #[test]
+    fn cmd_commands_are_quoted_when_the_path_needs_it() {
+        for (program, expected) in [
+            (r"C:\Users\jo\viberails.exe", r"C:\Users\jo\viberails.exe x"),
+            (
+                r"C:\Users\Zoé\viberails.exe",
+                r"C:\Users\Zoé\viberails.exe x",
+            ),
+            (
+                r"C:\Users\R&D\viberails.exe",
+                r#""C:\Users\R&D\viberails.exe" x"#,
+            ),
+            (r"C:\Users\jo (2)\v.exe", r#""C:\Users\jo (2)\v.exe" x"#),
+        ] {
+            assert_eq!(cmd_command(Path::new(program), "x"), expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cmd_runs_a_program_whatever_its_path() {
+        use std::{os::windows::process::CommandExt, process::Command};
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["plain", "R&D", "a (b)", "x^y", "it's, here; a=b"] {
+            let program = dir.path().join(name).join("script.cmd");
+            fs::create_dir_all(program.parent().unwrap()).unwrap();
+            fs::write(&program, "@echo ran %1\r\n").unwrap();
+
+            let output = Command::new("cmd.exe")
+                .arg("/C")
+                .raw_arg(format!("\"{}\"", cmd_command(&program, "x-callback")))
+                .output()
+                .unwrap();
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(stdout.trim(), "ran x-callback", "{name}: {output:?}");
+        }
     }
 
     #[test]

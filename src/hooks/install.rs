@@ -329,7 +329,7 @@ fn safe_remove_dir_all(path: &Path) -> Result<SafeRemoveResult> {
 ///   - `path`: Path to compare against the running binary
 ///
 /// Returns: `true` if `path` is the same file as the running process
-fn is_current_executable(path: &Path) -> bool {
+pub(crate) fn is_current_executable(path: &Path) -> bool {
     let Ok(current_exe) = env::current_exe() else {
         return false;
     };
@@ -554,9 +554,11 @@ pub fn install_binary(dst: &Path) -> Result<()> {
     let current_exe = env::current_exe().context("Unable to find current exe")?;
 
     //
-    // Skip copy if we're already running from the install location
+    // Skip copy if we're already running from the install location, which has
+    // another path when the home directory is a link. Removing it below would
+    // leave nothing to copy. A binary that is itself a link is replaced.
     //
-    if current_exe == dst {
+    if current_exe == dst || (is_current_executable(dst) && !dst.is_symlink()) {
         info!("already installed at {}", dst.display());
         return Ok(());
     }
