@@ -12,8 +12,8 @@ use viberails::{
     ConfigureArgs, JoinTeamArgs, Logging, LoginArgs, MenuAction, PROJECT_NAME, PROJECT_VERSION,
     Providers, UpgradeResult, clean_debug_logs, codex_hook, configure, get_debug_log_path,
     get_menu_options, hook, install, is_authorized, is_auto_upgrade_enabled, is_browser_available,
-    join_team, list, login, open_browser, poll_upgrade, poll_upgrade_from_hook, refresh_hooks, set_debug_mode,
-    show_configuration,
+    join_team, list, login, open_browser, poll_upgrade, poll_upgrade_from_hook, refresh_hooks,
+    set_debug_mode, show_configuration,
     tui::{MessageStyle, message_prompt, select_prompt, select_prompt_with_shortcuts, text_prompt},
     uninstall_all, uninstall_hooks, upgrade,
 };
@@ -490,7 +490,9 @@ fn main() -> Result<()> {
                 println!();
                 println!("Debug log location: {}", get_debug_log_path()?.display());
                 println!();
-                println!("Note: Debug logs accumulate over time. Run 'viberails debug-clean' to remove old logs.");
+                println!(
+                    "Note: Debug logs accumulate over time. Run 'viberails debug-clean' to remove old logs."
+                );
             }
             Ok(())
         }

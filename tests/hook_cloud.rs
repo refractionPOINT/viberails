@@ -77,7 +77,10 @@ impl MockCloud {
 
     /// The hook URL as the org config stores it: the last segment is the secret.
     fn hook_url(&self) -> String {
-        format!("http://127.0.0.1:{}/{OID}/viberails-adapter/{SECRET}", self.port)
+        format!(
+            "http://127.0.0.1:{}/{OID}/viberails-adapter/{SECRET}",
+            self.port
+        )
     }
 
     fn requests(&self) -> MutexGuard<'_, Vec<CapturedRequest>> {
@@ -399,7 +402,10 @@ fn unreachable_cloud_with_fail_closed_blocks_without_leaking_the_secret() {
         reason.starts_with("viberails cloud failure (Failed to connect to hook server at"),
         "{reason}"
     );
-    assert!(!reason.contains(SECRET), "block reason exposes the secret: {reason}");
+    assert!(
+        !reason.contains(SECRET),
+        "block reason exposes the secret: {reason}"
+    );
 }
 
 #[test]
@@ -453,7 +459,10 @@ fn assert_blocked_as_unchecked(out: &Output, cause: &str) {
         reason.contains("could not check this tool use") && reason.contains(cause),
         "{reason}"
     );
-    assert!(!reason.contains(SECRET), "block reason exposes the secret: {reason}");
+    assert!(
+        !reason.contains(SECRET),
+        "block reason exposes the secret: {reason}"
+    );
 }
 
 #[test]
@@ -496,7 +505,10 @@ fn unusable_event_with_fail_closed_blocks_if_it_is_a_tool_use() {
     let cloud = MockCloud::start(200, r#"{"success":true}"#);
     let sandbox = Sandbox::new(&user(false), OID, &cloud.hook_url());
 
-    let out = sandbox.run(&["claude-callback"], r#"{"tool_name":"Bash","tool_input":{"#);
+    let out = sandbox.run(
+        &["claude-callback"],
+        r#"{"tool_name":"Bash","tool_input":{"#,
+    );
     assert_blocked_as_unchecked(&out, "Unable to read the hook event");
 
     let out = sandbox.run(&["claude-callback"], r#"{"hook_event_name":"Stop","#);
@@ -645,7 +657,8 @@ fn prompt_is_not_sent_when_audit_prompts_is_off() {
     let mut settings = user(false);
     settings["audit_prompts"] = json!(false);
     let sandbox = Sandbox::new(&settings, OID, &cloud.hook_url());
-    let payload = json!({ "session_id": "s", "hook_event_name": "UserPromptSubmit", "prompt": "hi" });
+    let payload =
+        json!({ "session_id": "s", "hook_event_name": "UserPromptSubmit", "prompt": "hi" });
 
     let out = sandbox.run(&["claude-callback"], &line(&payload));
 
@@ -684,7 +697,6 @@ fn codex_tool_use_can_be_denied() {
     assert_eq!(body["meta_data"]["source"], "codex");
     assert_eq!(body["auth"], tool_use());
 }
-
 
 #[test]
 fn codex_notification_is_sent_and_cloud_errors_do_not_fail_the_hook() {

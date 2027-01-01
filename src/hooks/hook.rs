@@ -10,8 +10,9 @@ use crate::{
     common::PROJECT_NAME,
     config::{Config, blocks_unchecked_tools},
     providers::{
-        HookAnswer, LLmProviderTrait, Providers, claudecode::ClaudeCode, codex::Codex, copilot::Copilot, cursor::Cursor,
-        gemini::Gemini, log_payload_structure, openclaw::OpenClaw, opencode::OpenCode,
+        HookAnswer, LLmProviderTrait, Providers, claudecode::ClaudeCode, codex::Codex,
+        copilot::Copilot, cursor::Cursor, gemini::Gemini, log_payload_structure,
+        openclaw::OpenClaw, opencode::OpenCode,
     },
 };
 

@@ -163,7 +163,10 @@ mod tests {
     #[test]
     fn failures_far_apart_are_not_in_a_row() {
         assert_eq!(after_failure(&state(1, NOW - 5), NOW).failures, 2);
-        assert_eq!(after_failure(&state(1, NOW - FORGET_SECS - 1), NOW).failures, 1);
+        assert_eq!(
+            after_failure(&state(1, NOW - FORGET_SECS - 1), NOW).failures,
+            1
+        );
         assert_eq!(after_failure(&state(5, NOW + 60), NOW).failures, 1);
         assert_eq!(after_failure(&State::default(), NOW).failures, 1);
     }

@@ -244,9 +244,9 @@ pub(crate) fn without_our_notify(config: &str) -> Option<String> {
 
     let before = config.get(..key.span().start)?;
     let after = config.get(value.span().end..)?;
-    let before = before.rfind('\n').map_or("", |end| {
-        before.get(..=end).unwrap_or_default()
-    });
+    let before = before
+        .rfind('\n')
+        .map_or("", |end| before.get(..=end).unwrap_or_default());
     let after = after.split_once('\n').map_or("", |(_, rest)| rest);
     Some(format!("{before}{after}"))
 }

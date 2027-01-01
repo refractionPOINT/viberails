@@ -80,7 +80,10 @@ mod tests {
     #[test]
     fn commands_are_quoted_when_the_path_needs_it() {
         let plain = Path::new("/home/jo/.local/bin/viberails");
-        assert_eq!(sh_command(plain, "x-callback"), "/home/jo/.local/bin/viberails x-callback");
+        assert_eq!(
+            sh_command(plain, "x-callback"),
+            "/home/jo/.local/bin/viberails x-callback"
+        );
 
         let special = Path::new("/home/jo o'neil/bin/viberails");
         assert_eq!(
@@ -118,6 +121,9 @@ mod tests {
 
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(read_json(&real).unwrap().unwrap()["version"], 1);
-        assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 }

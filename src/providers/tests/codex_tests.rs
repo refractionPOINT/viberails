@@ -110,7 +110,10 @@ fn test_uninstall_removes_only_ours() {
     let codex = make_codex(dir.path());
     install(&codex);
     uninstall(&codex);
-    assert!(!dir.path().join("hooks.json").exists(), "nothing else was in it");
+    assert!(
+        !dir.path().join("hooks.json").exists(),
+        "nothing else was in it"
+    );
     uninstall(&codex);
 
     let mut json = json!({ "hooks": { "Stop": [
@@ -218,9 +221,8 @@ fn test_stop_event_has_the_response() {
     let dir = tempfile::tempdir().unwrap();
     let codex = make_codex(dir.path());
 
-    let event = codex.enrich_stop_event(
-        json!({ "hook_event_name": "Stop", "last_assistant_message": "done" }),
-    );
+    let event = codex
+        .enrich_stop_event(json!({ "hook_event_name": "Stop", "last_assistant_message": "done" }));
     assert_eq!(event["assistant_response"], "done");
 
     let event = json!({ "hook_event_name": "Stop", "last_assistant_message": null });

@@ -201,8 +201,14 @@ fn test_hook_has_a_command_for_each_shell() {
 
     let hook = &json["hooks"]["PreToolUse"][0];
     assert_eq!(hook["type"], "command");
-    assert_eq!(hook["bash"], "'/Users/jo smith/bin/viberails' copilot-callback");
-    assert_eq!(hook["powershell"], "& '/Users/jo smith/bin/viberails' copilot-callback");
+    assert_eq!(
+        hook["bash"],
+        "'/Users/jo smith/bin/viberails' copilot-callback"
+    );
+    assert_eq!(
+        hook["powershell"],
+        "& '/Users/jo smith/bin/viberails' copilot-callback"
+    );
     // Copilot does not need a matcher to run a hook for every tool
     assert!(hook.get("matcher").is_none());
 }
@@ -244,7 +250,10 @@ fn test_uninstall_from_preserves_other_hooks() {
     let hooks = json["hooks"]["PreToolUse"].as_array().unwrap();
     assert_eq!(hooks.len(), 1);
     assert_eq!(hooks[0]["bash"], "/other/program");
-    assert_eq!(json["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        json["hooks"]["UserPromptSubmit"].as_array().unwrap().len(),
+        1
+    );
 }
 
 #[test]
@@ -265,7 +274,10 @@ fn test_copilot_discovery() {
     let discovery = CopilotDiscovery;
     assert_eq!(discovery.id(), "copilot");
     assert_eq!(discovery.display_name(), "GitHub Copilot CLI");
-    assert_eq!(discovery.supported_hooks(), ["PreToolUse", "UserPromptSubmit"]);
+    assert_eq!(
+        discovery.supported_hooks(),
+        ["PreToolUse", "UserPromptSubmit"]
+    );
 }
 
 // write_answer format tests
@@ -311,10 +323,7 @@ fn test_block_response_custom_reason() {
         "permissionDecision": "deny",
         "permissionDecisionReason": reason.unwrap_or("Blocked by viberails policy")
     });
-    assert_eq!(
-        response["permissionDecisionReason"],
-        "Custom block reason"
-    );
+    assert_eq!(response["permissionDecisionReason"], "Custom block reason");
 }
 
 // Error path tests for install_into
