@@ -5,7 +5,9 @@ use tempfile::NamedTempFile;
 use crate::common::PROJECT_NAME;
 use crate::config::loader::LcOrg;
 
-use super::super::loader::{Config, UserConfig, parse_team_url};
+use super::super::loader::{
+    Config, UserConfig, blocks_unchecked_tools_in, decode_config, parse_team_url,
+};
 
 #[test]
 fn test_user_config_default() {
@@ -124,14 +126,107 @@ fn test_config_load_existing_invalid_json() {
 
 #[test]
 fn test_config_load_existing_missing_fields() {
-    let json = r#"{"user": {}}"#;
+    // The README tells users to write a config with a single setting
+    let json = r#"{"user": {"auto_upgrade": false}}"#;
 
     let mut temp_file = NamedTempFile::new().unwrap();
     temp_file.write_all(json.as_bytes()).unwrap();
 
-    let result = Config::load_existing(temp_file.path());
+    let config = Config::load_existing(temp_file.path()).unwrap();
 
-    assert!(result.is_err());
+    assert!(!config.user.auto_upgrade);
+    assert!(config.user.fail_open);
+    assert!(config.user.audit_tool_use);
+    assert!(config.user.audit_prompts);
+    assert!(!config.org.authorized());
+}
+
+#[test]
+fn test_missing_install_id_is_added_once() {
+    // Not a NamedTempFile: Windows does not replace a file that is open
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.json");
+    std::fs::write(&file, r#"{"user": {"fail_open": false}}"#).unwrap();
+
+    let mut config = Config::load_existing(&file).unwrap();
+    assert!(config.install_id.is_empty());
+    config.add_install_id(&file);
+
+    let saved = Config::load_existing(&file).unwrap();
+    assert!(!saved.install_id.is_empty());
+    assert_eq!(saved.install_id, config.install_id);
+    assert!(!saved.user.fail_open);
+}
+
+#[test]
+fn test_hooks_that_run_at_once_get_the_same_install_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.json");
+    std::fs::write(&file, "{}").unwrap();
+
+    // All of them read the file before one of them saves it
+    let configs: Vec<_> = (0..8)
+        .map(|_| Config::load_existing(&file).unwrap())
+        .collect();
+    let ids: std::collections::HashSet<_> = std::thread::scope(|scope| {
+        let hooks: Vec<_> = configs
+            .into_iter()
+            .map(|mut config| {
+                let file = &file;
+                scope.spawn(move || {
+                    config.add_install_id(file);
+                    config.install_id
+                })
+            })
+            .collect();
+        hooks.into_iter().map(|hook| hook.join().unwrap()).collect()
+    });
+
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let saved = Config::load_existing(&file).unwrap();
+    assert!(ids.contains(&saved.install_id));
+}
+
+#[test]
+fn test_decode_config() {
+    let text = "{\"org\": \"Zoé\"}";
+    let utf16 = |bom: [u8; 2], bytes: fn(u16) -> [u8; 2]| {
+        let mut content = bom.to_vec();
+        content.extend(text.encode_utf16().flat_map(bytes));
+        content
+    };
+
+    assert_eq!(decode_config(text.as_bytes()), text);
+    assert_eq!(decode_config(format!("\u{feff}{text}").as_bytes()), text);
+    assert_eq!(decode_config(&utf16([0xFF, 0xFE], u16::to_le_bytes)), text);
+    assert_eq!(decode_config(&utf16([0xFE, 0xFF], u16::to_be_bytes)), text);
+    assert_eq!(decode_config(b""), "");
+}
+
+#[test]
+fn test_blocks_unchecked_tools() {
+    for (content, expected) in [
+        (r#"{"user":{"fail_open":false}}"#, true),
+        (r#"{"user":{"fail_open":true}}"#, false),
+        (r#"{"user":{}}"#, false),
+        ("{}", false),
+        // Tool uses are not checked at all, so there is nothing to block
+        (
+            r#"{"user":{"fail_open":false,"audit_tool_use":false}}"#,
+            false,
+        ),
+        // Not valid configurations
+        ("{\"user\": {\n  \"fail_open\" : false,\n}", true),
+        (r#"{"user":{"fail_open":"false"}}"#, true),
+        ("{\"user\": {\n  \"fail_open\": true,\n}", false),
+        (
+            r#"{"user":{"fail_open":false,"audit_tool_use":false,}}"#,
+            false,
+        ),
+        ("", false),
+    ] {
+        assert_eq!(blocks_unchecked_tools_in(content), expected, "{content}");
+    }
 }
 
 #[test]

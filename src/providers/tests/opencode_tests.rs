@@ -146,6 +146,55 @@ fn test_render_substitutes_only_the_binary_constant() {
 }
 
 #[test]
+fn test_plugin_exports_one_object_for_every_version() {
+    // OpenCode 2.x only loads an object with an id and setup(), 1.x takes the
+    // object for its server(), and any other export would be run as a plugin.
+    let dir = TempDir::new().unwrap();
+    let plugin = make_opencode(&dir).render_plugin().unwrap();
+    let exports: Vec<&str> = plugin
+        .lines()
+        .filter(|line| line.starts_with("export"))
+        .collect();
+    assert_eq!(
+        exports,
+        ["export default { id: PLUGIN_NAME, setup, server: plugin };"]
+    );
+}
+
+#[test]
+fn test_refresh_updates_only_our_installed_plugin() {
+    let dir = TempDir::new().unwrap();
+    let opencode = make_opencode(&dir);
+
+    assert!(!opencode.refresh_if(|| Ok(())).unwrap());
+    assert!(!opencode.plugin_file().exists());
+
+    write_foreign_plugin(&opencode);
+    assert!(!opencode.refresh_if(|| Ok(())).unwrap());
+    std::fs::remove_file(opencode.plugin_file()).unwrap();
+
+    opencode.install("plugin").unwrap();
+    assert!(!opencode.refresh_if(|| Ok(())).unwrap());
+
+    let old = format!("// @{PROJECT_NAME}-plugin\nexport const plugin = async () => ({{}});\n");
+    std::fs::write(opencode.plugin_file(), &old).unwrap();
+
+    // An OpenCode that is too old would not start with the new one
+    let unknown = || anyhow::bail!("unknown version");
+    assert!(opencode.refresh_if(unknown).is_err());
+    assert_eq!(
+        std::fs::read_to_string(opencode.plugin_file()).unwrap(),
+        old
+    );
+
+    assert!(opencode.refresh_if(|| Ok(())).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(opencode.plugin_file()).unwrap(),
+        opencode.render_plugin().unwrap()
+    );
+}
+
+#[test]
 fn test_render_carries_no_hardcoded_project_name() {
     let dir = TempDir::new().unwrap();
     let rendered = make_opencode(&dir).render_plugin().unwrap();

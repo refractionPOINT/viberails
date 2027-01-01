@@ -12,7 +12,8 @@ use viberails::{
     ConfigureArgs, JoinTeamArgs, Logging, LoginArgs, MenuAction, PROJECT_NAME, PROJECT_VERSION,
     Providers, UpgradeResult, clean_debug_logs, codex_hook, configure, get_debug_log_path,
     get_menu_options, hook, install, is_authorized, is_auto_upgrade_enabled, is_browser_available,
-    join_team, list, login, open_browser, poll_upgrade, set_debug_mode, show_configuration,
+    join_team, list, login, open_browser, poll_upgrade, poll_upgrade_from_hook, refresh_hooks,
+    set_debug_mode, show_configuration,
     tui::{MessageStyle, message_prompt, select_prompt, select_prompt_with_shortcuts, text_prompt},
     uninstall_all, uninstall_hooks, upgrade,
 };
@@ -102,8 +103,9 @@ enum Command {
     /// `OpenAI` Codex callback
     #[command(hide = true)]
     CodexCallback {
-        /// JSON payload from Codex (passed as command line argument)
-        payload: String,
+        /// JSON payload of a `notify` program, which is what earlier versions
+        /// installed. Hooks have theirs on stdin.
+        payload: Option<String>,
     },
 
     /// `OpenCode` callback
@@ -370,6 +372,38 @@ fn show_menu() -> (bool, Result<()>) {
     }
 }
 
+/// Updates the integrations of an earlier version, and then viberails itself.
+///
+/// Hook callbacks must exit quickly since the AI tool waits for them, so they
+/// only ever start the upgrade in the background.
+fn keep_up_to_date(is_callback: bool, is_upgrade: bool) {
+    match refresh_hooks(is_callback) {
+        Ok(updated) if !updated.is_empty() => {
+            eprintln!(
+                "Updated the {PROJECT_NAME} hooks of {}. Restart these tools, and see \
+                 `/hooks` in Codex: it does not run new hooks until you approve them.",
+                updated.join(", ")
+            );
+        }
+        Ok(_) => {}
+        Err(e) => warn!("unable to update the hooks: {e:#}"),
+    }
+
+    // The upgrade command may have started one, which another would get in the way of
+    if is_upgrade || !is_auto_upgrade_enabled() {
+        return;
+    }
+
+    let polled = if is_callback {
+        poll_upgrade_from_hook()
+    } else {
+        poll_upgrade()
+    };
+    if let Err(e) = polled {
+        warn!("upgrade failure: {e}");
+    }
+}
+
 fn main() -> Result<()> {
     let args = UserArgs::parse();
 
@@ -392,9 +426,13 @@ fn main() -> Result<()> {
     // and recreate config files we just removed.
     // Tracks both CLI (Command::UninstallAll) and TUI menu (show_menu returns true).
     let mut is_uninstall_all = matches!(args.command, Some(Command::UninstallAll { .. }));
+    let is_upgrade = matches!(args.command, Some(Command::Upgrade { .. }));
 
     if is_callback {
-        init_callback_logging()?;
+        // Not being able to log is no reason to leave a tool use unchecked
+        if let Err(e) = init_callback_logging() {
+            eprintln!("{PROJECT_NAME}: unable to write logs: {e:#}");
+        }
     } else {
         init_logging(args.verbose)?;
     }
@@ -454,7 +492,9 @@ fn main() -> Result<()> {
                 println!();
                 println!("Debug log location: {}", get_debug_log_path()?.display());
                 println!();
-                println!("Note: Debug logs accumulate over time. Run 'viberails debug-clean' to remove old logs.");
+                println!(
+                    "Note: Debug logs accumulate over time. Run 'viberails debug-clean' to remove old logs."
+                );
             }
             Ok(())
         }
@@ -467,24 +507,15 @@ fn main() -> Result<()> {
         Some(Command::ClaudeCallback) => hook(Providers::ClaudeCode),
         Some(Command::CursorCallback) => hook(Providers::Cursor),
         Some(Command::GeminiCallback) => hook(Providers::GeminiCli),
-        Some(Command::CodexCallback { payload }) => codex_hook(&payload),
+        Some(Command::CodexCallback { payload }) => codex_hook(payload.as_deref()),
         Some(Command::OpencodeCallback) => hook(Providers::OpenCode),
         Some(Command::OpenclawCallback) => hook(Providers::OpenClaw),
         Some(Command::CopilotCallback) => hook(Providers::Copilot),
     };
 
-    //
-    // This'll try to upgrade every x hours on exit (if enabled).
-    // Skip for hook callbacks - they must exit quickly to avoid blocking
-    // the AI tool (e.g., Claude Code waits for the hook process to exit).
     // Skip after uninstall-all - would undo the cleanup by re-downloading the binary.
-    //
-    if !is_callback
-        && !is_uninstall_all
-        && is_auto_upgrade_enabled()
-        && let Err(e) = poll_upgrade()
-    {
-        warn!("upgrade failure: {e}");
+    if !is_uninstall_all {
+        keep_up_to_date(is_callback, is_upgrade);
     }
 
     ret

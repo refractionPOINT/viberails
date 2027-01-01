@@ -7,13 +7,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::outage::Outage;
 use crate::{
     common::{PROJECT_VERSION, PROJECT_VERSION_HASH, display_authorize_help, user_agent},
     config::Config,
     providers::Providers,
 };
 
-const CLOUD_API_TIMEOUT_SECS: u64 = 10;
+/// The AI tool waits for the answer, so this is also how long it can be held up.
+const CLOUD_API_TIMEOUT_SECS: u64 = 5;
+
+/// A larger request can time out because the connection is slow, which says
+/// nothing of the next one: most are a few kilobytes.
+const LARGE_REQUEST: usize = 64 * 1024;
 
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -198,7 +204,7 @@ impl<'a> CloudQuery<'a> {
         // Parse the URL and extract the secret from the last path segment
         // URL format: https://{hooks_domain}/{oid}/{adapter_name}/{secret}
         let (url, secret) = Self::extract_secret_from_url(&config.org.url)
-            .with_context(|| format!("Unable to get secret from {}", config.org.url))?;
+            .context("Unable to use the team URL of the configuration")?;
 
         info!("Using url={url}");
 
@@ -271,13 +277,7 @@ impl<'a> CloudQuery<'a> {
 
         // Measure API round-trip latency
         let start = Instant::now();
-        let ret = minreq::post(&self.url)
-            .with_timeout(CLOUD_API_TIMEOUT_SECS)
-            .with_header("User-Agent", user_agent())
-            .with_header("lc-secret", &self.secret)
-            .with_json(&req)
-            .context("Failed to serialize notification request")?
-            .send();
+        let ret = self.send(&req);
         let latency_ms = start.elapsed().as_millis();
 
         match &ret {
@@ -289,11 +289,35 @@ impl<'a> CloudQuery<'a> {
                 );
             }
             Err(e) => {
-                error!("Notification failed (rtt={latency_ms}ms): {e}");
+                error!("Notification failed (rtt={latency_ms}ms): {e:#}");
             }
         }
 
         Ok(())
+    }
+
+    /// Sends a request, unless the cloud recently stopped responding.
+    fn send(&self, req: &CloudRequest) -> Result<minreq::Response> {
+        let outage = Outage::new();
+        outage.check()?;
+
+        let body = serde_json::to_string(req).context("Failed to serialize the request")?;
+        let is_large = body.len() > LARGE_REQUEST;
+
+        let request = minreq::post(&self.url)
+            .with_timeout(CLOUD_API_TIMEOUT_SECS)
+            .with_header("User-Agent", user_agent())
+            .with_header("lc-secret", &self.secret)
+            .with_header("Content-Type", "application/json; charset=UTF-8")
+            .with_body(body);
+
+        let start = Instant::now();
+        let ret = request.send();
+        if ret.is_ok() || !is_large {
+            outage.record(ret.is_ok(), start.elapsed());
+        }
+
+        ret.with_context(|| format!("Failed to connect to hook server at {}", self.url))
     }
 
     pub fn authorize(&self, data: Value) -> Result<CloudVerdict> {
@@ -324,14 +348,7 @@ impl<'a> CloudQuery<'a> {
 
         // Measure API round-trip latency
         let start = Instant::now();
-        let res = minreq::post(&self.url)
-            .with_timeout(CLOUD_API_TIMEOUT_SECS)
-            .with_header("User-Agent", user_agent())
-            .with_header("lc-secret", &self.secret)
-            .with_json(&req)
-            .context("Failed to serialize authorization request")?
-            .send()
-            .with_context(|| format!("Failed to connect to hook server at {}", self.url))?;
+        let res = self.send(&req)?;
         let latency_ms = start.elapsed().as_millis();
 
         debug!(
@@ -379,7 +396,10 @@ mod tests {
     #[test]
     fn test_get_ppid_returns_some() {
         let ppid = get_ppid();
-        assert!(ppid.is_some(), "get_ppid() should return Some on Unix/Windows");
+        assert!(
+            ppid.is_some(),
+            "get_ppid() should return Some on Unix/Windows"
+        );
         assert!(ppid.is_some_and(|p| p > 0), "ppid should be > 0");
     }
 }

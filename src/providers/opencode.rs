@@ -5,13 +5,14 @@ use std::{fs, path::PathBuf};
 use anyhow::{Context, Result, anyhow};
 use log::{info, warn};
 use rust_embed::Embed;
+use semver::Version;
 use serde_json::Value;
 use tempfile::NamedTempFile;
 
 use crate::common::PROJECT_NAME;
 use crate::hooks::{binary_location, safe_remove_file};
 use crate::providers::discovery::{DiscoveryResult, ProviderDiscovery, ProviderFactory};
-use crate::providers::{HookEntry, LLmProviderTrait};
+use crate::providers::{HookEntry, LLmProviderTrait, host_version};
 
 #[derive(Embed)]
 #[folder = "resources/opencode/"]
@@ -43,6 +44,10 @@ const BIN_CONST_PREFIX: &str = "const CALLBACK_BIN =";
 /// is a single logical hook: the plugin file itself.
 /// See <https://opencode.ai/docs/plugins/>
 pub const OPENCODE_HOOKS: &[&str] = &["plugin"];
+
+/// The oldest `OpenCode` the plugin works with. Earlier ones ignore it, or do
+/// not start at all.
+const MIN_VERSION: Version = Version::new(1, 3, 4);
 
 /// Discovery implementation for `OpenCode`.
 pub struct OpenCodeDiscovery;
@@ -347,6 +352,21 @@ impl OpenCode {
     }
 }
 
+impl OpenCode {
+    /// Updates our plugin if it is outdated, once `check` accepted the host.
+    pub(crate) fn refresh_if(&self, check: impl FnOnce() -> Result<()>) -> Result<bool> {
+        let outdated = match self.read_our_plugin() {
+            Some(contents) => contents != self.render_plugin()?,
+            None => false,
+        };
+        if outdated {
+            check()?;
+            self.install("plugin")?;
+        }
+        Ok(outdated)
+    }
+}
+
 impl Display for OpenCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "OpenCode")
@@ -409,6 +429,16 @@ impl LLmProviderTrait for OpenCode {
         // planted at the plugin path is refused like everywhere else in the
         // uninstall path.
         safe_remove_file(&self.plugin_file)
+    }
+
+    fn check_host(&self) -> Result<()> {
+        host_version::require("OpenCode", "opencode", &MIN_VERSION)
+    }
+
+    /// An `OpenCode` that is too old does not start with this plugin, and another
+    /// tool, whose path may not have `opencode`, can be what runs this.
+    fn refresh(&self) -> Result<bool> {
+        self.refresh_if(|| host_version::require_known("OpenCode", "opencode", &MIN_VERSION))
     }
 
     fn list(&self) -> Result<Vec<HookEntry>> {

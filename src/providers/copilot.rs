@@ -1,41 +1,47 @@
 use std::fmt::Display;
+use std::io::{BufWriter, Stdout, Write};
 use std::{
     env, fs,
-    io::Write,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, anyhow};
 use log::{debug, info, warn};
+use semver::Version;
 use serde_json::{Value, json};
 
-use crate::common::EXECUTABLE_NAME;
+use crate::common::PROJECT_NAME;
 use crate::hooks::binary_location;
 use crate::providers::discovery::{DiscoveryResult, ProviderDiscovery, ProviderFactory};
-use crate::providers::{HookAnswer, HookDecision, HookEntry, LLmProviderTrait};
-
-use std::io::BufWriter;
-use std::io::Stdout;
+use crate::providers::hook_file::{powershell_command, read_json, sh_command, write_json};
+use crate::providers::{HookAnswer, HookDecision, HookEntry, LLmProviderTrait, host_version};
 
 /// Supported hooks for GitHub Copilot CLI
-/// Based on <https://docs.github.com/en/copilot/how-tos/copilot-cli/use-hooks>
+/// Based on <https://docs.github.com/en/copilot/reference/hooks-configuration>
 ///
-/// Copilot CLI hooks are per-project, stored at `.github/hooks/hooks.json`
-/// relative to the git repository root (or current working directory).
-pub const COPILOT_HOOKS: &[&str] = &["preToolUse", "userPromptSubmitted", "postToolUse"];
+/// Copilot accepts each event under two names, and the name selects the format
+/// of the payload. With these ones it is the format of Claude Code, tool names
+/// included, so that the same rules apply to both.
+///
+/// `PostToolUse` is not one of them: it was sent to the cloud as a second request
+/// to authorize a tool that had already run.
+pub const COPILOT_HOOKS: &[&str] = &["PreToolUse", "UserPromptSubmit"];
+
+const CALLBACK: &str = "copilot-callback";
+
+/// The first version with this format of the payload, for hooks of the user.
+const MIN_VERSION: Version = Version::new(1, 0, 21);
 
 /// Discovery implementation for GitHub Copilot CLI.
 pub struct CopilotDiscovery;
 
 impl CopilotDiscovery {
-    /// Get the Copilot config directory path.
-    ///
-    /// Note: Copilot documents `XDG_CONFIG_HOME` as an override, but it defaults
-    /// to `$HOME/.copilot` (non-standard XDG usage). We don't use `XDG_CONFIG_HOME`
-    /// for discovery because it's commonly set to `~/.config` on Linux, which would
-    /// cause false positive detection on every Linux system.
+    /// Get the Copilot directory: `$COPILOT_HOME`, or `~/.copilot`.
     fn copilot_dir() -> Option<PathBuf> {
-        dirs::home_dir().map(|h| h.join(".copilot"))
+        env::var_os("COPILOT_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".copilot")))
     }
 }
 
@@ -79,8 +85,12 @@ impl ProviderFactory for CopilotDiscovery {
 }
 
 pub struct Copilot {
-    command_line: String,
+    program: PathBuf,
+    /// Our own file among the user's hooks, which apply to every repository.
     hooks_file: PathBuf,
+    /// Where earlier versions installed: a file of the repository, shared with
+    /// everyone who works on it.
+    repo_hooks_file: Option<PathBuf>,
 }
 
 impl Copilot {
@@ -92,83 +102,59 @@ impl Copilot {
         Self::with_custom_path(exe)
     }
 
-    pub fn with_custom_path<P: AsRef<std::path::Path>>(program: P) -> Result<Self> {
-        let command_line = format!("{} copilot-callback", program.as_ref().display());
-
-        // Copilot CLI hooks are per-project at .github/hooks/hooks.json
-        // Use git root if available, otherwise fall back to CWD
-        let project_root = Self::find_git_root()
-            .or_else(|| env::current_dir().ok())
-            .ok_or_else(|| {
-                anyhow!("Unable to determine project root. Run from within a git repository")
-            })?;
-
-        let hooks_file = project_root.join(".github").join("hooks").join("hooks.json");
+    pub fn with_custom_path<P: AsRef<Path>>(program: P) -> Result<Self> {
+        let hooks_file = CopilotDiscovery::copilot_dir()
+            .ok_or_else(|| anyhow!("Unable to determine the Copilot directory"))?
+            .join("hooks")
+            .join(format!("{PROJECT_NAME}.json"));
         debug!("Copilot hooks file: {}", hooks_file.display());
 
         Ok(Self {
-            command_line,
+            program: program.as_ref().to_path_buf(),
             hooks_file,
+            repo_hooks_file: env::current_dir()
+                .ok()
+                .map(|dir| Self::repo_hooks_file(&dir)),
         })
     }
 
-    /// Create a Copilot provider with explicit program path and hooks file.
+    /// Create a Copilot provider with explicit paths.
     /// Used for testing only.
     #[cfg(test)]
-    pub fn with_test_paths<P: AsRef<std::path::Path>>(
+    pub fn with_test_paths<P: AsRef<Path>>(
         program: P,
         hooks_file: PathBuf,
+        repo_hooks_file: Option<PathBuf>,
     ) -> Self {
-        let command_line = format!("{} copilot-callback", program.as_ref().display());
-
         Self {
-            command_line,
+            program: program.as_ref().to_path_buf(),
             hooks_file,
+            repo_hooks_file,
         }
     }
 
-    /// Find the git repository root by walking parent directories for a `.git` entry.
-    /// Returns None if not inside a git repository.
+    /// The file earlier versions installed in when they were run in `dir`: at the
+    /// root of the git repository, or in `dir` itself outside of one.
     ///
     /// `.git` may be a directory (normal repo) or a file (submodule / linked worktree);
     /// either one marks the working tree root, which is what we want.
-    fn find_git_root() -> Option<PathBuf> {
-        let start = env::current_dir().ok()?;
-        start
-            .ancestors()
+    pub(crate) fn repo_hooks_file(dir: &Path) -> PathBuf {
+        dir.ancestors()
             .find(|dir| dir.join(".git").exists())
-            .map(Path::to_path_buf)
+            .unwrap_or(dir)
+            .join(".github")
+            .join("hooks")
+            .join("hooks.json")
     }
 
-    /// Ensure the hooks file exists, creating it with default structure if needed.
-    fn ensure_hooks_exist(&self) -> Result<()> {
-        if let Some(parent) = self.hooks_file.parent()
-            && !parent.exists()
-        {
-            fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "Unable to create hooks directory at {}",
-                    parent.display()
-                )
-            })?;
-        }
-
-        if !self.hooks_file.exists() {
-            let default = json!({
-                "version": 1,
-                "hooks": {}
-            });
-            let json_str = serde_json::to_string_pretty(&default)
-                .context("Failed to serialize default Copilot hooks")?;
-            fs::write(&self.hooks_file, json_str).with_context(|| {
-                format!(
-                    "Unable to create Copilot hooks file at {}",
-                    self.hooks_file.display()
-                )
-            })?;
-        }
-
-        Ok(())
+    /// Our hook, for each shell Copilot may run it with.
+    fn hook(&self) -> Value {
+        json!({
+            "type": "command",
+            "bash": sh_command(&self.program, CALLBACK),
+            "powershell": powershell_command(&self.program, CALLBACK),
+            "comment": format!("{PROJECT_NAME} security hook"),
+        })
     }
 
     pub(crate) fn install_into(&self, hook_type: &str, json: &mut Value) -> Result<()> {
@@ -182,7 +168,7 @@ impl Copilot {
         // Ensure version field exists
         root.entry("version").or_insert(json!(1));
 
-        let hooks_obj = root
+        let hook_type_arr = root
             .entry("hooks")
             .or_insert_with(|| json!({}))
             .as_object_mut()
@@ -191,9 +177,7 @@ impl Copilot {
                     "Expected 'hooks' field in {} to be an object",
                     self.hooks_file.display()
                 )
-            })?;
-
-        let hook_type_arr = hooks_obj
+            })?
             .entry(hook_type)
             .or_insert_with(|| json!([]))
             .as_array_mut()
@@ -204,72 +188,111 @@ impl Copilot {
                 )
             })?;
 
-        // Copilot uses `bash` field (not `command`) and has no `matcher` field
-        // Check if already installed by matching the `bash` field
-        let already_installed = hook_type_arr
-            .iter()
-            .any(|h| h.get("bash").and_then(|c| c.as_str()) == Some(&self.command_line));
-
-        if already_installed {
-            warn!(
-                "{hook_type} already exists in {}",
-                self.hooks_file.display()
-            );
-            return Ok(());
-        }
-
-        // Insert our hook at the beginning
-        // Copilot format: { "type": "command", "bash": "<cmd>", "comment": "..." }
-        hook_type_arr.insert(
-            0,
-            json!({
-                "type": "command",
-                "bash": &self.command_line,
-                "comment": "viberails security hook"
-            }),
-        );
+        // Replace ours, as the binary may have moved
+        hook_type_arr.retain(|h| !is_our_hook(h));
+        hook_type_arr.insert(0, self.hook());
 
         Ok(())
     }
 
-    pub(crate) fn uninstall_from(&self, hook_type: &str, json: &mut Value) {
-        let hooks_obj = json
-            .as_object_mut()
-            .and_then(|root| root.get_mut("hooks"))
-            .and_then(|h| h.as_object_mut());
-
-        let Some(hooks_obj) = hooks_obj else {
-            warn!("No hooks found in {}", self.hooks_file.display());
+    /// Removes our hooks from the file of the repository. This is not what makes
+    /// the install or the uninstall succeed, so it only reports errors.
+    fn clean_repository(&self) {
+        let Some(file) = &self.repo_hooks_file else {
             return;
         };
-
-        let Some(hook_type_arr) = hooks_obj.get_mut(hook_type).and_then(|v| v.as_array_mut())
-        else {
-            warn!(
-                "No {hook_type} hooks found in {}",
-                self.hooks_file.display()
-            );
-            return;
-        };
-
-        // Remove our hook by matching executables ending with EXECUTABLE_NAME in the `bash` field
-        let original_len = hook_type_arr.len();
-        hook_type_arr.retain(|h| {
-            let Some(cmd) = h.get("bash").and_then(|c| c.as_str()) else {
-                return true;
-            };
-            !cmd.split_whitespace()
-                .next()
-                .is_some_and(|exe| exe.ends_with(EXECUTABLE_NAME))
-        });
-
-        if hook_type_arr.len() == original_len {
-            warn!(
-                "{hook_type} hook not found in {}",
-                self.hooks_file.display()
-            );
+        match remove_our_hooks(file, None) {
+            Ok(false) => {}
+            Ok(true) => eprintln!(
+                "Removed the {PROJECT_NAME} hooks from {}. If this file is committed, commit the \
+                 change too: those hooks block every Copilot command of anyone who does not have \
+                 {PROJECT_NAME} at the same path.",
+                file.display()
+            ),
+            Err(e) => eprintln!("Unable to look for old {PROJECT_NAME} hooks: {e:#}"),
         }
     }
+}
+
+fn hook_command(hook: &Value) -> Option<&str> {
+    ["bash", "powershell", "command"]
+        .iter()
+        .find_map(|field| hook.get(field)?.as_str())
+}
+
+fn is_our_hook(hook: &Value) -> bool {
+    hook_command(hook).is_some_and(|cmd| cmd.contains(PROJECT_NAME) && cmd.ends_with(CALLBACK))
+}
+
+/// Removes our hooks for one event, or for all of them, and returns whether
+/// there were any.
+pub(crate) fn uninstall_from(hook_type: Option<&str>, json: &mut Value) -> bool {
+    let Some(hooks) = json.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return false;
+    };
+
+    let mut removed = false;
+    for (name, entries) in hooks.iter_mut() {
+        if hook_type.is_none_or(|wanted| wanted == name)
+            && let Some(entries) = entries.as_array_mut()
+        {
+            let before = entries.len();
+            entries.retain(|h| !is_our_hook(h));
+            removed |= entries.len() != before;
+        }
+    }
+    removed
+}
+
+/// Same as `uninstall_from` for a file, which is deleted if nothing is left in it.
+fn remove_our_hooks(file: &Path, hook_type: Option<&str>) -> Result<bool> {
+    let Some(mut json) = read_json(file)? else {
+        return Ok(false);
+    };
+    if !uninstall_from(hook_type, &mut json) {
+        return Ok(false);
+    }
+
+    if is_empty_hooks_file(&json) {
+        fs::remove_file(file).with_context(|| format!("Unable to remove {}", file.display()))?;
+    } else {
+        write_json(file, &json)?;
+    }
+    Ok(true)
+}
+
+fn is_empty_hooks_file(json: &Value) -> bool {
+    json.as_object().is_some_and(|root| {
+        root.iter().all(|(key, value)| match key.as_str() {
+            "version" => true,
+            "hooks" => value.as_object().is_some_and(|hooks| {
+                hooks
+                    .values()
+                    .all(|entries| entries.as_array().is_some_and(Vec::is_empty))
+            }),
+            _ => false,
+        })
+    })
+}
+
+fn entries(json: &Value) -> Vec<HookEntry> {
+    let Some(hooks) = json.get("hooks").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+
+    hooks
+        .iter()
+        .filter_map(|(hook_type, entries)| Some((hook_type, entries.as_array()?)))
+        .flat_map(|(hook_type, entries)| {
+            entries.iter().filter_map(|hook| {
+                Some(HookEntry {
+                    hook_type: hook_type.clone(),
+                    matcher: "*".to_string(),
+                    command: hook_command(hook)?.to_string(),
+                })
+            })
+        })
+        .collect()
 }
 
 impl Display for Copilot {
@@ -279,34 +302,18 @@ impl Display for Copilot {
 }
 
 impl LLmProviderTrait for Copilot {
+    fn check_host(&self) -> Result<()> {
+        host_version::require("GitHub Copilot CLI", "copilot", &MIN_VERSION)
+    }
+
     fn install(&self, hook_type: &str) -> Result<()> {
         info!("Installing {hook_type} in {}", self.hooks_file.display());
 
-        self.ensure_hooks_exist()?;
+        let mut json = read_json(&self.hooks_file)?.unwrap_or_else(|| json!({}));
+        self.install_into(hook_type, &mut json)?;
+        write_json(&self.hooks_file, &json)?;
 
-        let data = fs::read_to_string(&self.hooks_file)
-            .with_context(|| format!("Unable to read {}", self.hooks_file.display()))?;
-
-        let mut json: Value = serde_json::from_str(&data).with_context(|| {
-            format!("Unable to parse JSON data in {}", self.hooks_file.display())
-        })?;
-
-        self.install_into(hook_type, &mut json)
-            .with_context(|| format!("Unable to update {}", self.hooks_file.display()))?;
-
-        let json_str =
-            serde_json::to_string_pretty(&json).context("Failed to serialize Copilot hooks")?;
-
-        let mut fd = fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .create(true)
-            .open(&self.hooks_file)
-            .with_context(|| format!("Unable to open {} for writing", self.hooks_file.display()))?;
-
-        fd.write_all(json_str.as_bytes())
-            .with_context(|| format!("Failed to write to {}", self.hooks_file.display()))?;
-
+        self.clean_repository();
         Ok(())
     }
 
@@ -316,63 +323,38 @@ impl LLmProviderTrait for Copilot {
             self.hooks_file.display()
         );
 
-        let data = fs::read_to_string(&self.hooks_file)
-            .with_context(|| format!("Unable to read {}", self.hooks_file.display()))?;
+        if !remove_our_hooks(&self.hooks_file, Some(hook_type))? {
+            warn!("No {hook_type} hook in {}", self.hooks_file.display());
+        }
 
-        let mut json: Value = serde_json::from_str(&data).with_context(|| {
-            format!("Unable to parse JSON data in {}", self.hooks_file.display())
-        })?;
-
-        self.uninstall_from(hook_type, &mut json);
-
-        let json_str =
-            serde_json::to_string_pretty(&json).context("Failed to serialize Copilot hooks")?;
-
-        let mut fd = fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .create(true)
-            .open(&self.hooks_file)
-            .with_context(|| format!("Unable to open {} for writing", self.hooks_file.display()))?;
-
-        fd.write_all(json_str.as_bytes())
-            .with_context(|| format!("Failed to write to {}", self.hooks_file.display()))?;
-
+        self.clean_repository();
         Ok(())
     }
 
     fn list(&self) -> Result<Vec<HookEntry>> {
-        let data = fs::read_to_string(&self.hooks_file)
-            .with_context(|| format!("Unable to read {}", self.hooks_file.display()))?;
+        let mut hooks = read_json(&self.hooks_file)?
+            .as_ref()
+            .map_or_else(Vec::new, entries);
 
-        let json: Value = serde_json::from_str(&data).with_context(|| {
-            format!("Unable to parse JSON data in {}", self.hooks_file.display())
-        })?;
-
-        let mut entries = Vec::new();
-
-        let Some(hooks_obj) = json.get("hooks").and_then(|h| h.as_object()) else {
-            return Ok(entries);
-        };
-
-        for (hook_type, hook_arr) in hooks_obj {
-            let Some(hook_arr) = hook_arr.as_array() else {
-                continue;
-            };
-
-            for hook in hook_arr {
-                // Copilot uses `bash` field, not `command`
-                if let Some(bash_cmd) = hook.get("bash").and_then(|c| c.as_str()) {
-                    entries.push(HookEntry {
-                        hook_type: hook_type.clone(),
-                        matcher: "*".to_string(),
-                        command: bash_cmd.to_string(),
-                    });
-                }
+        // The ones of an earlier version, for uninstall to find them
+        if let Some(file) = &self.repo_hooks_file
+            && let Ok(Some(mut json)) = read_json(file)
+            && let Some(events) = json.get_mut("hooks").and_then(Value::as_object_mut)
+        {
+            for entries in events.values_mut().filter_map(Value::as_array_mut) {
+                entries.retain(is_our_hook);
             }
+            hooks.extend(entries(&json));
         }
 
-        Ok(entries)
+        Ok(hooks)
+    }
+
+    /// Copilot denies a tool use when its hook exits with an error, which must not
+    /// happen unless the user asked to fail closed.
+    fn report_failure(&self, error: anyhow::Error) -> Result<()> {
+        eprintln!("{PROJECT_NAME}: {error:#}");
+        Ok(())
     }
 
     /// Override `write_answer` for Copilot's permission decision format.

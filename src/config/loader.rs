@@ -1,23 +1,32 @@
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+};
 
 use crate::tui::{ConfigEntry, ConfigView};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use bon::Builder;
-use log::{debug, info};
+use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::{
     PROJECT_NAME,
-    common::project_config_dir,
+    common::{project_config_dir, project_config_dir_path},
     hooks::{binary_location, install_binary},
+    providers::write_text,
 };
 
 use colored::Colorize;
 
 const CONFIG_FILE_NAME: &str = "config.json";
+
+/// Keeps the install ID of a configuration that was written without one.
+const INSTALL_ID_FILE_NAME: &str = "install_id";
 
 #[derive(clap::Args)]
 pub struct ConfigureArgs {
@@ -42,18 +51,16 @@ pub struct JoinTeamArgs {
 
 #[derive(Serialize, Deserialize, Builder)]
 #[allow(clippy::struct_excessive_bools)]
+#[serde(default)]
 pub struct UserConfig {
     pub fail_open: bool,
     /// Send tool use events to cloud for authorization (default: true)
-    #[serde(default = "default_true")]
     #[builder(default = true)]
     pub audit_tool_use: bool,
     /// Send prompt/chat events to cloud for audit logging (default: true)
-    #[serde(default = "default_true")]
     #[builder(default = true)]
     pub audit_prompts: bool,
     /// Enable debug mode for verbose logging (default: false)
-    #[serde(default)]
     #[builder(default = false)]
     pub debug: bool,
     /// Enable automatic upgrade checks on exit (default: true).
@@ -63,16 +70,12 @@ pub struct UserConfig {
     ///
     /// Note: There is no CLI command to toggle this setting. To disable auto-upgrades,
     /// manually edit `~/.config/viberails/config.json` and set `"auto_upgrade": false`.
-    #[serde(default = "default_true")]
     #[builder(default = true)]
     pub auto_upgrade: bool,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LcOrg {
     pub oid: String,
     pub name: String,
@@ -98,17 +101,44 @@ impl Default for UserConfig {
     }
 }
 
+/// Settings that are left out have their default value.
 #[derive(Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default)]
     pub user: UserConfig,
+    /// Empty when it was left out, until `load` gives it a value.
+    #[serde(default)]
     pub install_id: String,
+    #[serde(default)]
     pub org: LcOrg,
+}
+
+fn new_install_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+/// The ID in this file, which gets a new one if it does not exist. AI tools run
+/// several hooks at once, and only the first one to create it chooses the ID.
+fn shared_install_id(file: &Path) -> Result<String> {
+    let dir = file.parent().context("No directory for the install id")?;
+    let id = new_install_id();
+
+    let mut temp = NamedTempFile::new_in(dir)?;
+    temp.write_all(id.as_bytes())?;
+    match temp.persist_noclobber(file) {
+        Ok(_) => Ok(id),
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
+            let id = fs::read_to_string(file)?.trim().to_string();
+            ensure!(!id.is_empty(), "{} is empty", file.display());
+            Ok(id)
+        }
+        Err(e) => Err(e.error.into()),
+    }
 }
 
 impl Config {
     pub(crate) fn load_existing(config_file: &Path) -> Result<Self> {
-        let config_string = fs::read_to_string(config_file)
-            .with_context(|| format!("Unable to read {}", config_file.display()))?;
+        let config_string = read_config(config_file)?;
 
         let config: Config = serde_json::from_str(&config_string)
             .context("Unable to deserialize configuration data")?;
@@ -116,9 +146,28 @@ impl Config {
         Ok(config)
     }
 
+    /// Gives an ID to this installation, and saves it: each hook is a new process,
+    /// and would otherwise look like another installation to the cloud.
+    pub(crate) fn add_install_id(&mut self, config_file: &Path) {
+        self.install_id = shared_install_id(&config_file.with_file_name(INSTALL_ID_FILE_NAME))
+            .unwrap_or_else(|e| {
+                warn!("Unable to share the install id: {e:#}");
+                new_install_id()
+            });
+        info!("install id: {}", self.install_id);
+
+        // In one step, as other hooks may be reading the file
+        let saved = serde_json::to_string_pretty(self)
+            .map_err(anyhow::Error::from)
+            .and_then(|config| write_text(config_file, &config));
+        if let Err(e) = saved {
+            warn!("Unable to save the install id: {e:#}");
+        }
+    }
+
     fn create_new() -> Self {
         let user = UserConfig::default();
-        let install_id = Uuid::new_v4().to_string();
+        let install_id = new_install_id();
         let org = LcOrg::default();
 
         info!("install id: {install_id}");
@@ -224,18 +273,29 @@ impl Config {
     ///
     /// Returns: Loaded config or new default config if file doesn't exist
     pub fn load() -> Result<Self> {
-        let config_dir = project_config_dir()?;
-        let config_file = config_dir.join("config.json");
+        let config_file = config_file()?;
+
+        // Creates the directory, or makes it private. It can be used as it is when
+        // it is read-only, or belongs to an administrator.
+        if let Err(e) = project_config_dir() {
+            warn!("{e:#}");
+        }
 
         debug!("Loading config from {}", config_file.display());
 
         // Try to load existing config, create new one if file doesn't exist
         // This avoids TOCTOU race between exists() check and read
         match Config::load_existing(&config_file) {
-            Ok(config) => {
+            Ok(mut config) => {
                 debug!("Config loaded successfully from {}", config_file.display());
                 // Fix permissions on existing config files (lazy upgrade for old installations)
-                fix_config_file_permissions(&config_file)?;
+                // The settings were read, so not owning the file is no reason to ignore them
+                if let Err(e) = fix_config_file_permissions(&config_file) {
+                    warn!("{e:#}");
+                }
+                if config.install_id.is_empty() {
+                    config.add_install_id(&config_file);
+                }
                 Ok(config)
             }
             Err(e) => {
@@ -301,6 +361,60 @@ pub(crate) fn fix_config_file_permissions(_path: &std::path::Path) -> Result<()>
     Ok(())
 }
 
+fn config_file() -> Result<PathBuf> {
+    Ok(project_config_dir_path()?.join(CONFIG_FILE_NAME))
+}
+
+/// Whether a tool use that could not be checked must be blocked, for when the
+/// configuration may be the reason it could not be.
+///
+/// A configuration that cannot be parsed still counts as failing closed when its
+/// `fail_open` is visibly something other than `true`.
+#[must_use]
+pub fn blocks_unchecked_tools() -> bool {
+    config_file()
+        .and_then(|file| read_config(&file))
+        .is_ok_and(|content| blocks_unchecked_tools_in(&content))
+}
+
+/// Reads a configuration file, which may have been written by hand: on Windows,
+/// `PowerShell` and some editors save text as UTF-16, or as UTF-8 with a BOM.
+fn read_config(config_file: &Path) -> Result<String> {
+    fs::read(config_file)
+        .map(|content| decode_config(&content))
+        .with_context(|| format!("Unable to read {}", config_file.display()))
+}
+
+pub(crate) fn decode_config(content: &[u8]) -> String {
+    let utf16 = |content: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = content.as_chunks().0.iter().copied().map(unit).collect();
+        String::from_utf16_lossy(&units)
+    };
+
+    match content {
+        [0xFF, 0xFE, content @ ..] => utf16(content, u16::from_le_bytes),
+        [0xFE, 0xFF, content @ ..] => utf16(content, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, content @ ..] | content => String::from_utf8_lossy(content).into_owned(),
+    }
+}
+
+/// What a setting looks like in a configuration that cannot be parsed, or None
+/// when it is not there. Anything other than `true` counts as false.
+fn visible_setting(content: &str, name: &str) -> Option<bool> {
+    let compact: String = content.split_whitespace().collect();
+    let (_, value) = compact.split_once(&format!("\"{name}\":"))?;
+    Some(value.starts_with("true"))
+}
+
+pub(crate) fn blocks_unchecked_tools_in(content: &str) -> bool {
+    if let Ok(config) = serde_json::from_str::<Config>(content) {
+        return config.user.audit_tool_use && !config.user.fail_open;
+    }
+
+    visible_setting(content, "fail_open") == Some(false)
+        && visible_setting(content, "audit_tool_use") != Some(false)
+}
+
 /// Reads the debug flag from config without triggering permission fixes.
 ///
 /// This is used during logging initialization to avoid a chicken-and-egg problem:
@@ -319,7 +433,7 @@ pub fn is_debug_mode_enabled() -> bool {
     let config_file = config_dir.join(PROJECT_NAME).join(CONFIG_FILE_NAME);
 
     // Try to read and parse config file directly
-    let Ok(content) = fs::read_to_string(&config_file) else {
+    let Ok(content) = read_config(&config_file) else {
         return false;
     };
 
@@ -497,8 +611,17 @@ pub fn set_debug_mode(enable: bool) -> Result<()> {
 /// Returns: true if auto-upgrade is enabled (default), false if disabled
 #[must_use]
 pub fn is_auto_upgrade_enabled() -> bool {
-    // Default to enabled if config can't be loaded
-    Config::load().map_or(true, |config| config.user.auto_upgrade)
+    if let Ok(config) = Config::load() {
+        return config.user.auto_upgrade;
+    }
+
+    // Default to enabled if config can't be loaded, unless it was visibly turned
+    // off: a mistake elsewhere in the file must not replace a pinned version.
+    config_file()
+        .and_then(|file| read_config(&file))
+        .map_or(true, |content| {
+            visible_setting(&content, "auto_upgrade") != Some(false)
+        })
 }
 
 /// Get the path to the debug log directory.

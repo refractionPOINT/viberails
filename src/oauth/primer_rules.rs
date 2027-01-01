@@ -12,15 +12,19 @@ use crate::cloud::lc_api::DRRule;
 // === Helper functions for rule generation ===
 //
 // The `cc_*` helpers cover every provider that reports a tool call as
-// `tool_name` + `tool_input` — Claude Code and `OpenCode` both do. The two
-// disagree on spelling, and the rules have to match either:
+// `tool_name` + `tool_input`: Claude Code, Codex, Copilot and `OpenCode`. They
+// disagree on spelling, and the rules have to match each:
 //
-//   - tool names: Claude Code capitalizes (`Write`), `OpenCode` does not
-//     (`write`), and D&R string comparison is case sensitive.
-//   - argument keys: Claude Code uses snake_case (`file_path`), `OpenCode`
-//     camelCase (`filePath`). `command` and `url` happen to agree.
+//   - tool names: Claude Code, Codex and Copilot capitalize (`Write`), `OpenCode`
+//     does not (`write`), and D&R string comparison is case sensitive. The shell
+//     is `Bash`, and `bash` or, since 2.x, `shell` in `OpenCode`.
+//   - argument keys: Claude Code uses snake_case (`file_path`), `OpenCode` 1.x
+//     camelCase (`filePath`), and `OpenCode` 2.x and Copilot `path`. `command`
+//     and `url` happen to agree.
+//   - Codex and `OpenCode` 2.x also change files with a patch, which names them
+//     in its text: see `patch_rule`.
 //
-// So each helper emits both spellings. The alternative — a parallel set of
+// So each helper emits every spelling. The alternative — a parallel set of
 // per-provider rule builders wired into all eleven rules — is the same
 // coverage with eleven times the surface to keep in sync.
 
@@ -34,11 +38,38 @@ const BINARY_PATH: &str = concat!(".local/bin/", env!("CARGO_PKG_NAME"));
 const OPENCODE_PLUGIN_PATH: &str =
     concat!(".config/opencode/plugin/", env!("CARGO_PKG_NAME"), ".js");
 
+/// Our hooks file for GitHub Copilot CLI.
+/// Keep in sync with `providers::copilot`.
+const COPILOT_HOOKS_PATH: &str = concat!(".copilot/hooks/", env!("CARGO_PKG_NAME"), ".json");
+
+/// Hook config file patterns to monitor.
+/// NOTE: Keep in sync with providers in src/providers/*.rs
+const HOOK_CONFIG_FILES: &[&str] = &[
+    ".claude/settings.json", // Claude Code
+    ".cursor/hooks.json",    // Cursor
+    ".gemini/settings.json", // Gemini CLI
+    COPILOT_HOOKS_PATH,
+    ".github/hooks/hooks.json", // GitHub Copilot CLI, by earlier versions
+    ".codex/hooks.json",        // OpenAI Codex CLI
+    ".codex/config.toml",       // OpenAI Codex CLI, which can turn its hooks off
+    // OpenCode loads a plugin file rather than a hook command, so the
+    // plugin *is* the hook configuration; opencode.json is not read by us.
+    OPENCODE_PLUGIN_PATH,
+    ".openclaw/openclaw.json", // OpenClaw
+];
+
 /// Argument keys holding a file path, across the providers that report
 /// `tool_input`.
 const FILE_PATH_KEYS: &[&str] = &[
     "event/auth/tool_input/file_path",
     "event/auth/tool_input/filePath",
+    "event/auth/tool_input/path",
+];
+
+/// Argument keys holding a patch: Codex, then `OpenCode`.
+const PATCH_KEYS: &[&str] = &[
+    "event/auth/tool_input/command",
+    "event/auth/tool_input/patchText",
 ];
 
 /// Generate file path contains rules (Claude Code and `OpenCode`)
@@ -113,6 +144,35 @@ fn cc_tool_rule(tool: &str, condition_rules: Vec<Value>) -> Value {
     })
 }
 
+/// Generate a rule for the patches that change one of these files
+fn patch_rule(paths: &[&str]) -> Value {
+    let names: Vec<Value> = ["apply_patch", "patch"]
+        .iter()
+        .map(
+            |name| serde_json::json!({ "op": "is", "path": "event/auth/tool_name", "value": name }),
+        )
+        .collect();
+    let files: Vec<Value> = paths
+        .iter()
+        .flat_map(|p| {
+            // Only the headers, as the text of a patch can mention any file
+            let escaped = p.replace('.', r"\.");
+            let re = format!(r"\*\*\* (Add File|Update File|Delete File|Move to): .*{escaped}");
+            PATCH_KEYS
+                .iter()
+                .map(move |key| serde_json::json!({ "op": "matches", "path": key, "re": re }))
+        })
+        .collect();
+
+    serde_json::json!({
+        "op": "and",
+        "rules": [
+            { "op": "or", "rules": names },
+            { "op": "or", "rules": files }
+        ]
+    })
+}
+
 /// Match a tool name as spelled by Claude Code and as spelled by `OpenCode`
 /// (`Write` / `write`, `WebFetch` / `webfetch`), collapsing to one comparison
 /// when the two agree.
@@ -122,6 +182,9 @@ fn cc_tool_name_rules(tool: &str) -> Vec<Value> {
 
     if lowercase != tool {
         names.push(lowercase);
+    }
+    if tool == "Bash" {
+        names.push("shell".to_string());
     }
 
     names
@@ -278,30 +341,17 @@ fn create_ssh_access_rule(oid: &str, jwt: &str) -> Result<()> {
 /// Monitors: Claude, Copilot, Cursor, Gemini, Codex, `OpenCode`, `OpenClaw` config files
 fn create_hook_config_tamper_rule(oid: &str, jwt: &str) -> Result<()> {
     info!("Creating hook config tampering detection rule");
-    // Hook config file patterns to monitor
-    // NOTE: Keep in sync with providers in src/providers/*.rs
-    let config_files = [
-        ".claude/settings.json",    // Claude Code
-        ".cursor/hooks.json",       // Cursor
-        ".gemini/settings.json",    // Gemini CLI
-        ".github/hooks/hooks.json", // GitHub Copilot CLI (per-project)
-        ".codex/config.toml",       // OpenAI Codex CLI
-        // OpenCode loads a plugin file rather than a hook command, so the
-        // plugin *is* the hook configuration; opencode.json is not read by us.
-        OPENCODE_PLUGIN_PATH,
-        ".openclaw/openclaw.json", // OpenClaw
-    ];
-
     let detect = serde_json::json!({
         "op": "or",
         "rules": [
             // Claude Code: Write/Edit/Bash
-            cc_tool_rule("Write", cc_file_path_rules(&config_files)),
-            cc_tool_rule("Edit", cc_file_path_rules(&config_files)),
-            cc_tool_rule("Bash", cc_command_rules(&config_files)),
+            cc_tool_rule("Write", cc_file_path_rules(HOOK_CONFIG_FILES)),
+            cc_tool_rule("Edit", cc_file_path_rules(HOOK_CONFIG_FILES)),
+            cc_tool_rule("Bash", cc_command_rules(HOOK_CONFIG_FILES)),
+            patch_rule(HOOK_CONFIG_FILES),
             // OpenClaw: write/exec
-            oc_tool_rule("write", oc_file_path_rules(&config_files)),
-            oc_tool_rule("exec", oc_command_rules(&config_files)),
+            oc_tool_rule("write", oc_file_path_rules(HOOK_CONFIG_FILES)),
+            oc_tool_rule("exec", oc_command_rules(HOOK_CONFIG_FILES)),
         ],
         "target": "webhook"
     });
@@ -332,6 +382,7 @@ fn create_binary_tamper_rule(oid: &str, jwt: &str) -> Result<()> {
             // === Claude Code / OpenCode detection ===
             cc_tool_rule("Write", cc_file_path_rules(&[BINARY_PATH])),
             cc_tool_rule("Bash", cc_command_rules(&[BINARY_PATH])),
+            patch_rule(&[BINARY_PATH]),
             // === OpenClaw detection ===
             {
                 "op": "and",
@@ -415,6 +466,7 @@ fn create_persistence_modification_rule(oid: &str, jwt: &str) -> Result<()> {
             cc_tool_rule("Write", cc_file_path_rules(&persistence_paths)),
             cc_tool_rule("Edit", cc_file_path_rules(&persistence_paths)),
             cc_tool_rule("Bash", cc_command_rules(&persistence_commands)),
+            patch_rule(&persistence_paths),
             // OpenClaw: write/exec
             oc_tool_rule("write", oc_file_path_rules(&persistence_paths)),
             oc_tool_rule("exec", oc_command_rules(&persistence_commands)),
@@ -950,6 +1002,30 @@ mod tests {
     }
 
     #[test]
+    fn test_shell_rules_cover_opencode_2() {
+        let rule = cc_tool_rule("Bash", cc_command_rules(&["rm"]));
+
+        assert_eq!(
+            values_for(&rule, "event/auth/tool_name"),
+            vec!["Bash", "bash", "shell"]
+        );
+    }
+
+    #[test]
+    fn test_patch_rule_matches_the_files_a_patch_changes() {
+        let rule = patch_rule(&[".bashrc"]);
+
+        assert_eq!(
+            values_for(&rule, "event/auth/tool_name"),
+            vec!["apply_patch", "patch"]
+        );
+        let expected = r"\*\*\* (Add File|Update File|Delete File|Move to): .*\.bashrc";
+        for key in PATCH_KEYS {
+            assert_eq!(values_for(&rule, key), vec![expected]);
+        }
+    }
+
+    #[test]
     fn test_tool_rule_does_not_repeat_an_already_lowercase_name() {
         let rule = cc_tool_rule("bash", cc_command_rules(&["rm"]));
 
@@ -957,9 +1033,15 @@ mod tests {
     }
 
     #[test]
-    fn test_file_path_rules_cover_both_argument_spellings() {
-        // Claude Code sends tool_input.file_path, OpenCode tool_input.filePath.
+    fn test_file_path_rules_cover_every_argument_spelling() {
+        // Claude Code sends tool_input.file_path, OpenCode 1.x tool_input.filePath,
+        // OpenCode 2.x and Copilot tool_input.path.
         let rules = Value::Array(cc_file_path_rules(&[".ssh"]));
+
+        assert_eq!(
+            values_for(&rules, "event/auth/tool_input/path"),
+            vec![".ssh"]
+        );
 
         assert_eq!(
             values_for(&rules, "event/auth/tool_input/file_path"),
@@ -995,6 +1077,12 @@ mod tests {
             format!(".config/opencode/plugin/{PROJECT_NAME}.js")
         );
         assert_eq!(BINARY_PATH, format!(".local/bin/{PROJECT_NAME}"));
+        for file in [
+            format!(".copilot/hooks/{PROJECT_NAME}.json"),
+            ".codex/hooks.json".to_string(),
+        ] {
+            assert!(HOOK_CONFIG_FILES.contains(&file.as_str()), "{file}");
+        }
     }
 }
 

@@ -16,7 +16,7 @@ const PLUGIN_NAME = "__PROJECT_NAME__";
 const CALLBACK_BIN = __CALLBACK_BIN__;
 const CALLBACK_ARG = "opencode-callback";
 
-// Both budgets must exceed the binary's own cloud timeout (10s), otherwise a
+// Both budgets must exceed the binary's own cloud timeout (5s), otherwise a
 // slow cloud is killed mid-request here: the authorization would fail open
 // before the binary could answer, and the audit event would be lost outright.
 const AUTHORIZE_TIMEOUT_MS = 30000;
@@ -138,42 +138,77 @@ function callCallback(payload, timeoutMs) {
   });
 }
 
-export const plugin = async ({ directory, worktree }) => {
-  return {
-    // Awaited before the tool runs. Throwing rejects the call and surfaces the
-    // reason to the model, which is how a block is enforced in OpenCode.
-    "tool.execute.before": async (input, output) => {
-      const decision = await callCallback(
-        {
-          hook_event_name: "tool.execute.before",
-          session_id: input.sessionID,
-          call_id: input.callID,
-          tool_name: input.tool,
-          tool_input: output.args ?? {},
-          cwd: directory,
-          worktree,
-        },
-        AUTHORIZE_TIMEOUT_MS,
-      );
+/// Ask whether a tool may run. Throwing rejects the call and surfaces the reason
+/// to the model, which is how a block is enforced in every version of OpenCode.
+async function authorize(payload) {
+  const decision = await callCallback(
+    { hook_event_name: "tool.execute.before", ...payload },
+    AUTHORIZE_TIMEOUT_MS,
+  );
 
-      if (decision && decision.decision === "block") {
-        throw new Error(decision.reason || `blocked by ${PLUGIN_NAME} policy`);
-      }
+  if (decision && decision.decision === "block") {
+    throw new Error(decision.reason || `blocked by ${PLUGIN_NAME} policy`);
+  }
+}
+
+/// Report the end of an assistant turn, for auditing. Both versions of OpenCode
+/// are reported under the name the event has in 1.x.
+async function notifyIdle(payload) {
+  await callCallback({ hook_event_name: "session.idle", ...payload }, NOTIFY_TIMEOUT_MS);
+}
+
+/// The plugin for OpenCode 1.x, which calls the exported function and uses the
+/// hooks it returns.
+async function plugin({ directory, worktree }) {
+  return {
+    "tool.execute.before": async (input, output) => {
+      await authorize({
+        session_id: input.sessionID,
+        call_id: input.callID,
+        tool_name: input.tool,
+        tool_input: output.args ?? {},
+        cwd: directory,
+        worktree,
+      });
     },
 
-    // session.idle marks the end of an assistant turn; forwarded for auditing.
     event: async ({ event }) => {
       if (event.type !== "session.idle") return;
-
-      await callCallback(
-        {
-          hook_event_name: "session.idle",
-          session_id: event.properties?.sessionID,
-          cwd: directory,
-          worktree,
-        },
-        NOTIFY_TIMEOUT_MS,
-      );
+      await notifyIdle({ session_id: event.properties?.sessionID, cwd: directory, worktree });
     },
   };
-};
+}
+
+/// The plugin for OpenCode 2.x, which registers hooks on the context it is given
+/// and does not run plugins of 1.x.
+async function setup(ctx) {
+  const cwd = ctx.location?.directory;
+
+  await ctx.tool.hook("execute.before", async (event) => {
+    await authorize({
+      session_id: event.sessionID,
+      call_id: event.id,
+      tool_name: event.tool,
+      tool_input: event.input ?? {},
+      cwd,
+    });
+  });
+
+  const controller = new AbortController();
+  (async () => {
+    for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+      // The migration guide of OpenCode names session.idle, 2.7 sends the other.
+      if (event.type !== "session.idle" && event.type !== "session.execution.succeeded") continue;
+      await notifyIdle({ session_id: event.data?.sessionID, cwd });
+    }
+  })().catch((err) => {
+    if (!controller.signal.aborted) log(`Event stream error: ${err.message}`);
+  });
+
+  return () => controller.abort();
+}
+
+// This has to be an object, and the only export: 2.x wants an object with an id
+// and setup(), and 1.x calls server() on it since 1.3.4. Older ones only accept
+// functions, and fail to start on this; the installer checks for that.
+export default { id: PLUGIN_NAME, setup, server: plugin };

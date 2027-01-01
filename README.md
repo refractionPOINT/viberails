@@ -40,7 +40,7 @@ AI coding assistants like Claude Code, Cursor, and Copilot are transforming how 
 - **Privacy Controls** - Choose what gets sent to the cloud:
     - Full audit (tool calls + prompts)
     - Tool authorization only (no prompts)
-    - Fully local operation
+    - Off (nothing is sent, and nothing is checked)
 
 - **Fail-Safe Design** - Configurable fail-open/fail-closed behavior ensures developers aren't blocked
 
@@ -113,20 +113,21 @@ Viberails automatically detects which AI tools you have installed and lets you c
 
 **Available provider IDs:** `claude-code`, `copilot`, `cursor`, `gemini-cli`, `codex`, `opencode`, `openclaw`
 
-#### GitHub Copilot CLI: per-project hooks
+Hooks are installed once per machine, in your home directory, and apply to every project.
 
-Unlike the other supported tools — which install a single hook configuration in your home directory that applies everywhere — **GitHub Copilot CLI hooks are per-repository**. Copilot loads hooks from `.github/hooks/hooks.json` at the root of the current working directory (typically your git repository), so a single global install is not possible.
+#### OpenAI Codex CLI: approve the hooks
 
-What this means in practice:
+Codex does not run a hook until you approve it. After `viberails install`, start `codex`, enter `/hooks`, and trust the Viberails hooks. **Until then nothing is checked, and `codex exec` does not tell you so.** The hooks are in `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), and need Codex 0.124.0 or later.
 
-- **Run `viberails install` from inside each repository** where you want Copilot to be hooked. The hook file is written to `<repo>/.github/hooks/hooks.json`; if you're not inside a git repo, Viberails falls back to the current directory.
-- **Commit the hooks file** if you want teammates and the Copilot cloud agent to pick up the same policy. The Copilot cloud agent reads `.github/hooks/` from the default branch.
-- **`viberails list` and `viberails uninstall-hooks` are also directory-scoped** for Copilot — run them from the repo whose hooks you want to inspect or remove.
-- **A fresh clone has no Viberails hook** until you either re-run `viberails install` in it or the file was committed to the repo.
+#### GitHub Copilot CLI: clean up older installs
 
-All other providers (Claude Code, Cursor, Gemini CLI, Codex, OpenCode, OpenClaw) remain global and only need to be installed once per machine.
+Viberails installs its Copilot hooks in `~/.copilot/hooks/viberails.json` (or `$COPILOT_HOME/hooks/viberails.json`), which needs Copilot CLI 1.0.21 or later.
+
+Earlier versions wrote them to `.github/hooks/hooks.json` in the repository instead, with the path of one person's home directory. **If that file was committed, Copilot refuses every command of anyone who trusts the folder and does not have Viberails at the same path.** To fix a repository, run `viberails install` from inside it: the old hooks are removed from the file, and hooks that are not from Viberails stay. Then commit the change.
 
 #### OpenCode: plugin file
+
+Works with OpenCode 1.3.4 and later, 2.x included.
 
 OpenCode has no shell-command hook — it loads plugins as JavaScript modules from disk. Viberails therefore installs a small plugin at `~/.config/opencode/plugin/viberails.js` (or `$XDG_CONFIG_HOME/opencode/plugin/viberails.js`) instead of editing `opencode.json`. The plugin forwards tool calls to `viberails opencode-callback` and denies a call by throwing, which surfaces the policy reason to the model.
 
@@ -175,26 +176,26 @@ viberails show-config
 ```
 
 This displays your current configuration including:
-- **Fail Open** - Whether tools are approved locally when cloud is unreachable (default: true)
+- **Fail Open** - Whether tools are allowed when they can't be checked, because the cloud is unreachable or the setup is broken (default: true). Turn it off to block them instead: `viberails configure --fail-open false`
 - **Audit Tool Use** - Send tool calls to cloud for authorization (default: true)
 - **Audit Prompts** - Send prompts/chat to cloud for audit logging (default: true)
 - **Organization** - Your team name and webhook URL
 - **Debug Mode** - Enable verbose logging for troubleshooting (default: disabled)
 - **Auto Upgrade** - Automatic background updates (default: enabled)
 
-Configuration can be modified by editing `~/.config/viberails/config.json`.
+Configuration can be modified with `viberails configure`, or by editing `config.json`:
+
+- **Linux:** `~/.config/viberails/config.json`
+- **macOS:** `~/Library/Application Support/viberails/config.json`
+- **Windows:** `%APPDATA%\viberails\config.json`
+
+### When the Cloud Does Not Respond
+
+Each tool call waits up to 5 seconds for an answer. After two calls in a row without one (calls over 64 KB do not count), Viberails stops asking for 30 seconds so that your assistant isn't slowed down by an outage. Until the cloud responds again, tool calls are allowed or blocked at once, depending on **Fail Open**.
 
 ### Disabling Auto-Upgrade
 
-Viberails automatically checks for and installs updates in the background. To disable this:
-
-```bash
-# Edit your config file
-# On Linux/macOS: ~/.config/viberails/config.json
-# On Windows: %APPDATA%\viberails\config.json
-```
-
-Set `auto_upgrade` to `false` in the `user` section:
+Viberails automatically checks for and installs updates in the background. To disable this, set `auto_upgrade` to `false` in the `user` section of `config.json` and leave the rest of the file as it is:
 
 ```json
 {
@@ -237,7 +238,7 @@ viberails debug
 # Use your AI coding tool - detailed logs will be captured
 # ...
 
-# View the logs
+# View the logs (on macOS: ~/Library/Application Support/viberails/debug/)
 ls ~/.local/share/viberails/debug/
 cat ~/.local/share/viberails/debug/debug-*.log
 

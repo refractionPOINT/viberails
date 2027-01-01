@@ -41,6 +41,79 @@ All notable changes to viberails will be documented in this file.
 
 ### Fixed
 
+- **Installations that only ever run hooks are now upgraded.** The upgrade check was skipped
+  for hooks, so it only happened when someone ran a `viberails` command by hand. Hooks now
+  start it in a detached process, at most once an hour, and never wait for it.
+- **Upgrades only move forward.** The published version (`v1.0.8`) was compared as text with
+  the running one (`1.0.8`), which never match: every check downloaded and reinstalled the
+  same version, and a newer build was replaced by an older release. Versions are now compared
+  as versions. `viberails upgrade --force` still installs whatever is published, and is no
+  longer undone by the automatic check that followed it.
+- An installation whose binary is a link into a directory that cannot be written to is upgraded.
+
+- **GitHub Copilot CLI hooks no longer break Copilot for teammates.** They were written to
+  `.github/hooks/hooks.json` in the repository, with the path of the binary in one person's
+  home directory, and the README recommended committing that file. Copilot denies a tool use
+  when its hook fails, so everyone without viberails at that path had every command refused.
+  - The hooks are now in `~/.copilot/hooks/viberails.json` and cover every repository.
+    Requires Copilot CLI 1.0.21 or later.
+  - `install` and `uninstall` remove the old hooks from the repository they are run in.
+    **Commit that change** if the file was committed.
+  - Copilot now reports tools with the same names and fields as Claude Code (`Bash`,
+    `tool_input`), so detection rules written for one apply to the other.
+  - `postToolUse` is no longer hooked: it was sent as a second request to authorize a tool
+    that had already run. Results of Copilot tools are therefore no longer recorded.
+  - On Windows, the hooks now have the `powershell` command Copilot needs to run them.
+  - A broken viberails setup no longer denies every Copilot command, unless `fail_open` is off.
+
+- **OpenAI Codex CLI commands can now be blocked.** viberails was installed as the `notify`
+  program, which Codex only runs at the end of a turn: nothing was ever checked beforehand.
+  It now uses Codex's hooks (`PreToolUse`, `UserPromptSubmit` and `Stop`) in
+  `~/.codex/hooks.json`. Requires Codex 0.124.0 or later.
+  - **Codex asks you to approve new hooks**: start `codex`, enter `/hooks` and trust them.
+  - `install` replaced a `notify` program you had set up, and dropped the comments of
+    `config.toml`. It now only removes its own `notify` line, and leaves the rest as it is.
+
+- **The OpenClaw gateway now loads the plugin.** Its manifest did not ask to be loaded at
+  startup, so the gateway skipped it silently and no tool call was checked. Only
+  `openclaw agent --local` did load it. Restart the gateway after installing.
+
+- **OpenCode 2.x is supported.** It does not run plugins written for 1.x, and only says so in
+  its log: no tool call was checked. The plugin now works in both, from OpenCode 1.3.4 on,
+  and `install` refuses older versions, which fail to start with it.
+
+- **The fixes for Codex, OpenCode and OpenClaw reach existing installations.** An upgrade only
+  replaced the binary, and left the files in the AI tools as they were. The first run of a new
+  version now updates those that are installed, and tries again once an hour if one cannot be.
+  OpenCode is only updated once its version is known, as one older than 1.3.4 would not start:
+  if `opencode` is not in the path, run `viberails install`.
+  It does not for GitHub Copilot CLI: run `viberails install` again there, since the new hooks
+  apply to all your repositories. The next `viberails` command you run tells which tools were
+  updated, as some have to be restarted, and Codex asks for your approval.
+- **`install` leaves a tool alone when its version is too old for the new hooks.** It says which
+  version is needed, and keeps what an earlier viberails installed.
+- **Installations in a home directory that is reached through a link are upgraded too.** On
+  Linux, running `viberails install` again there also removed the binary.
+
+- **An unresponsive cloud no longer holds up every tool call.** Each call waited 10 seconds.
+  The wait is now 5 seconds, and after two calls in a row without an answer the cloud is left
+  alone for 30 seconds: tool calls are then allowed or blocked at once, depending on `fail_open`.
+  Requests over 64 KB that time out do not count, as the connection may just be slow.
+- **`fail_open: false` now also holds when the setup is broken.** A missing team, an unusable
+  team URL, a damaged `config.json` or an unreadable event made the hook exit with an error,
+  which AI tools treat as "go ahead". The tool use is now blocked, with the cause.
+- A `config.json` with only some of the settings, as the README shows, is accepted. It was
+  rejected, which turned all checks off. So is one saved as UTF-16, or as UTF-8 with a BOM, as
+  PowerShell does.
+- `"auto_upgrade": false` holds even when there is a mistake elsewhere in `config.json`.
+- Events written on several lines are accepted, and so are those with half of an emoji, which
+  were not checked.
+- A configuration directory that is read-only, or belongs to an administrator, can be used.
+- **The starter detection rules cover the current tools.** They missed the shell of OpenCode 2.x,
+  file changes made with a patch (Codex, OpenCode 2.x), and the new hook files of Codex and
+  Copilot. Only teams created from now on get them: the rules of existing teams do not change.
+- The team URL, which contains the secret, is no longer part of an error message.
+
 - **OpenCode provider now works.** It was registered and offered in the installer, but
   installing it had no effect: nothing ever invoked `viberails opencode-callback`.
   - Wrote hooks into an `opencode.json` key (`plugins`, an object of `{enabled, command}`)

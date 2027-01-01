@@ -139,7 +139,11 @@ fn install_hooks_for_provider(
         return results;
     };
 
-    let provider = match factory.create() {
+    let provider = factory.create().and_then(|provider| {
+        provider.check_host()?;
+        Ok(provider)
+    });
+    let provider = match provider {
         Ok(p) => p,
         Err(e) => {
             results.push(InstallResult {
@@ -329,7 +333,7 @@ fn safe_remove_dir_all(path: &Path) -> Result<SafeRemoveResult> {
 ///   - `path`: Path to compare against the running binary
 ///
 /// Returns: `true` if `path` is the same file as the running process
-fn is_current_executable(path: &Path) -> bool {
+pub(crate) fn is_current_executable(path: &Path) -> bool {
     let Ok(current_exe) = env::current_exe() else {
         return false;
     };
@@ -554,9 +558,11 @@ pub fn install_binary(dst: &Path) -> Result<()> {
     let current_exe = env::current_exe().context("Unable to find current exe")?;
 
     //
-    // Skip copy if we're already running from the install location
+    // Skip copy if we're already running from the install location, which has
+    // another path when the home directory is a link. Removing it below would
+    // leave nothing to copy. A binary that is itself a link is replaced.
     //
-    if current_exe == dst {
+    if current_exe == dst || (is_current_executable(dst) && !dst.is_symlink()) {
         info!("already installed at {}", dst.display());
         return Ok(());
     }
@@ -657,6 +663,13 @@ pub fn install(providers: Option<&str>) -> Result<()> {
         )?;
     } else {
         println!("\nHooks installed successfully! Your AI coding tools will now use viberails.");
+    }
+
+    for note in selected_ids
+        .iter()
+        .filter_map(|id| registry.get(id)?.after_install())
+    {
+        println!("\n{} {note}", "[ACTION NEEDED]".yellow());
     }
 
     Ok(())
