@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 use crate::common::PROJECT_NAME;
-use crate::providers::opencode::{OPENCODE_HOOKS, OpenCode, OpenCodeDiscovery};
+use crate::providers::opencode::{
+    OPENCODE_HOOKS, OpenCode, OpenCodeDiscovery, is_too_old, parse_host_version,
+};
 use crate::providers::{LLmProviderTrait, ProviderDiscovery};
 
 const PROGRAM: &str = "/usr/bin/test-program";
@@ -143,6 +145,38 @@ fn test_render_substitutes_only_the_binary_constant() {
     // substituted into prose elsewhere in the file.
     assert!(!rendered.contains(BIN_PLACEHOLDER));
     assert_eq!(rendered.matches(PROGRAM).count(), 1);
+}
+
+#[test]
+fn test_plugin_exports_one_object_for_every_version() {
+    // OpenCode 2.x only loads an object with an id and setup(), 1.x takes the
+    // object for its server(), and any other export would be run as a plugin.
+    let dir = TempDir::new().unwrap();
+    let plugin = make_opencode(&dir).render_plugin().unwrap();
+    let exports: Vec<&str> = plugin
+        .lines()
+        .filter(|line| line.starts_with("export"))
+        .collect();
+    assert_eq!(
+        exports,
+        ["export default { id: PLUGIN_NAME, setup, server: plugin };"]
+    );
+}
+
+#[test]
+fn test_host_version() {
+    for (output, too_old) in [
+        ("1.19.6\n", false),
+        ("opencode v2.7.0\n", false),
+        ("1.3.4", false),
+        ("1.3.3", true),
+        ("1.2.27\n", true),
+        ("0.0.0-dev-202612301234", false),
+    ] {
+        assert_eq!(is_too_old(&parse_host_version(output).unwrap()), too_old, "{output}");
+    }
+    assert!(parse_host_version("").is_none());
+    assert!(parse_host_version("unknown command").is_none());
 }
 
 #[test]

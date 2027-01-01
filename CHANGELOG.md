@@ -76,6 +76,10 @@ All notable changes to viberails will be documented in this file.
   startup, so the gateway skipped it silently and no tool call was checked. Only
   `openclaw agent --local` did load it. Restart the gateway after installing.
 
+- **OpenCode 2.x is supported.** It does not run plugins written for 1.x, and only says so in
+  its log: no tool call was checked. The plugin now works in both, from OpenCode 1.3.4 on,
+  and `install` refuses older versions, which fail to start with it.
+
 - **An unresponsive cloud no longer holds up every tool call.** Each call waited 10 seconds.
   The wait is now 5 seconds, and after two calls in a row without an answer the cloud is left
   alone for 30 seconds: tool calls are then allowed or blocked at once, depending on `fail_open`.

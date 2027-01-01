@@ -127,6 +127,8 @@ Earlier versions wrote them to `.github/hooks/hooks.json` in the repository inst
 
 #### OpenCode: plugin file
 
+Works with OpenCode 1.3.4 and later, 2.x included.
+
 OpenCode has no shell-command hook — it loads plugins as JavaScript modules from disk. Viberails therefore installs a small plugin at `~/.config/opencode/plugin/viberails.js` (or `$XDG_CONFIG_HOME/opencode/plugin/viberails.js`) instead of editing `opencode.json`. The plugin forwards tool calls to `viberails opencode-callback` and denies a call by throwing, which surfaces the policy reason to the model.
 
 `viberails uninstall-hooks` removes that file and leaves any other plugins in the directory untouched. If some other file already occupies that name, viberails will not overwrite, list or delete it — `install` reports the conflict instead.
