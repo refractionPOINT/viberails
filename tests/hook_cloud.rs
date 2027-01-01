@@ -566,6 +566,39 @@ fn unauthorized_install_is_an_error_and_calls_no_cloud() {
     assert_eq!(cloud.requests().len(), 0);
 }
 
+// ---- Copilot: an error of the hook denies the tool use ----
+
+#[test]
+fn copilot_denial_uses_its_own_format() {
+    let cloud = MockCloud::start(200, r#"{"success":false,"reason":"destructive command"}"#);
+    let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+
+    let out = sandbox.run(&["copilot-callback"], &line(&tool_use()));
+
+    assert_success(&out);
+    assert_eq!(
+        block_answer(&out),
+        json!({
+            "permissionDecision": "deny",
+            "permissionDecisionReason": "Command blocked by policy. Reason: destructive command",
+        })
+    );
+}
+
+#[test]
+fn copilot_broken_setup_denies_only_with_fail_closed() {
+    let sandbox = Sandbox::new(&user(true), "", "");
+    let out = sandbox.run(&["copilot-callback"], &line(&tool_use()));
+    assert_success(&out);
+    assert_eq!(stdout(&out), "");
+    assert!(stderr(&out).contains("not authorized"), "{}", stderr(&out));
+
+    let sandbox = Sandbox::new(&user(false), "", "");
+    let out = sandbox.run(&["copilot-callback"], &line(&tool_use()));
+    assert_success(&out);
+    assert_eq!(block_answer(&out)["permissionDecision"], "deny");
+}
+
 // ---- prompts and other non-tool events: notify only ----
 
 #[test]

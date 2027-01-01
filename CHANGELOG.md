@@ -49,6 +49,21 @@ All notable changes to viberails will be documented in this file.
   same version, and a newer build was replaced by an older release. Versions are now compared
   as versions. `viberails upgrade --force` still installs whatever is published.
 
+- **GitHub Copilot CLI hooks no longer break Copilot for teammates.** They were written to
+  `.github/hooks/hooks.json` in the repository, with the path of the binary in one person's
+  home directory, and the README recommended committing that file. Copilot denies a tool use
+  when its hook fails, so everyone without viberails at that path had every command refused.
+  - The hooks are now in `~/.copilot/hooks/viberails.json` and cover every repository.
+    Requires Copilot CLI 1.0.21 or later.
+  - `install` and `uninstall` remove the old hooks from the repository they are run in.
+    **Commit that change** if the file was committed.
+  - Copilot now reports tools with the same names and fields as Claude Code (`Bash`,
+    `tool_input`), so detection rules written for one apply to the other.
+  - `postToolUse` is no longer hooked: it was sent as a second request to authorize a tool
+    that had already run. Results of Copilot tools are therefore no longer recorded.
+  - On Windows, the hooks now have the `powershell` command Copilot needs to run them.
+  - A broken viberails setup no longer denies every Copilot command, unless `fail_open` is off.
+
 - **An unresponsive cloud no longer holds up every tool call.** Each call waited 10 seconds.
   The wait is now 5 seconds, and after two calls in a row without an answer the cloud is left
   alone for 30 seconds: tool calls are then allowed or blocked at once, depending on `fail_open`.

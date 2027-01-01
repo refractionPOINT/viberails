@@ -113,18 +113,13 @@ Viberails automatically detects which AI tools you have installed and lets you c
 
 **Available provider IDs:** `claude-code`, `copilot`, `cursor`, `gemini-cli`, `codex`, `opencode`, `openclaw`
 
-#### GitHub Copilot CLI: per-project hooks
+Hooks are installed once per machine, in your home directory, and apply to every project.
 
-Unlike the other supported tools — which install a single hook configuration in your home directory that applies everywhere — **GitHub Copilot CLI hooks are per-repository**. Copilot loads hooks from `.github/hooks/hooks.json` at the root of the current working directory (typically your git repository), so a single global install is not possible.
+#### GitHub Copilot CLI: clean up older installs
 
-What this means in practice:
+Viberails installs its Copilot hooks in `~/.copilot/hooks/viberails.json` (or `$COPILOT_HOME/hooks/viberails.json`), which needs Copilot CLI 1.0.21 or later.
 
-- **Run `viberails install` from inside each repository** where you want Copilot to be hooked. The hook file is written to `<repo>/.github/hooks/hooks.json`; if you're not inside a git repo, Viberails falls back to the current directory.
-- **Commit the hooks file** if you want teammates and the Copilot cloud agent to pick up the same policy. The Copilot cloud agent reads `.github/hooks/` from the default branch.
-- **`viberails list` and `viberails uninstall-hooks` are also directory-scoped** for Copilot — run them from the repo whose hooks you want to inspect or remove.
-- **A fresh clone has no Viberails hook** until you either re-run `viberails install` in it or the file was committed to the repo.
-
-All other providers (Claude Code, Cursor, Gemini CLI, Codex, OpenCode, OpenClaw) remain global and only need to be installed once per machine.
+Versions before 1.0.10 wrote them to `.github/hooks/hooks.json` in the repository instead, with the path of one person's home directory. **If that file was committed, Copilot refuses every command of anyone who does not have Viberails at the same path**, Copilot's cloud agent included. To fix a repository, run `viberails install` from inside it: the old hooks are removed from the file, and hooks that are not from Viberails stay. Then commit the change.
 
 #### OpenCode: plugin file
 

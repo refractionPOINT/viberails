@@ -14,6 +14,7 @@ pub mod copilot;
 pub mod cursor;
 pub mod discovery;
 pub mod gemini;
+mod hook_file;
 pub mod openclaw;
 pub mod opencode;
 pub mod registry;
