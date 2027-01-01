@@ -72,6 +72,10 @@ All notable changes to viberails will be documented in this file.
   - `install` replaced a `notify` program you had set up, and dropped the comments of
     `config.toml`. It now only removes its own `notify` line, and leaves the rest as it is.
 
+- **The OpenClaw gateway now loads the plugin.** Its manifest did not ask to be loaded at
+  startup, so the gateway skipped it silently and no tool call was checked. Only
+  `openclaw agent --local` did load it. Restart the gateway after installing.
+
 - **An unresponsive cloud no longer holds up every tool call.** Each call waited 10 seconds.
   The wait is now 5 seconds, and after two calls in a row without an answer the cloud is left
   alone for 30 seconds: tool calls are then allowed or blocked at once, depending on `fail_open`.

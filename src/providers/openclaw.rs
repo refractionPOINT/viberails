@@ -64,6 +64,10 @@ impl ProviderDiscovery for OpenClawDiscovery {
     fn supported_hooks(&self) -> &'static [&'static str] {
         OPENCLAW_HOOKS
     }
+
+    fn after_install(&self) -> Option<&'static str> {
+        Some("Restart the OpenClaw gateway if it is running, for it to load the viberails plugin.")
+    }
 }
 
 impl ProviderFactory for OpenClawDiscovery {
@@ -106,6 +110,8 @@ impl OpenClaw {
             "version": "1.0.0",
             "description": format!("{} security and compliance monitoring for tool calls", PROJECT_NAME),
             "main": "index.ts",
+            // Without this the gateway does not load the plugin, and says nothing
+            "activation": { "onStartup": true },
             "configSchema": {
                 "type": "object",
                 "additionalProperties": false,

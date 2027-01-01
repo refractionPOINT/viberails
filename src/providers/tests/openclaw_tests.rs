@@ -190,6 +190,14 @@ fn test_install_into_fails_on_entries_not_object() {
 
 // Generated content tests
 #[test]
+fn test_plugin_is_loaded_when_the_gateway_starts() {
+    // The gateway skips plugins that do not ask for it, without a word
+    let json: serde_json::Value =
+        serde_json::from_str(&OpenClaw::generate_plugin_manifest()).unwrap();
+    assert_eq!(json["activation"]["onStartup"], true);
+}
+
+#[test]
 fn test_generate_plugin_manifest_contains_required_fields() {
     let manifest = OpenClaw::generate_plugin_manifest();
 
