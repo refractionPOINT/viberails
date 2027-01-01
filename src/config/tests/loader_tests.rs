@@ -143,15 +143,16 @@ fn test_config_load_existing_missing_fields() {
 
 #[test]
 fn test_missing_install_id_is_added_once() {
-    let mut file = NamedTempFile::new().unwrap();
-    file.write_all(br#"{"user": {"fail_open": false}}"#)
-        .unwrap();
+    // Not a NamedTempFile: Windows does not replace a file that is open
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.json");
+    std::fs::write(&file, r#"{"user": {"fail_open": false}}"#).unwrap();
 
-    let mut config = Config::load_existing(file.path()).unwrap();
+    let mut config = Config::load_existing(&file).unwrap();
     assert!(config.install_id.is_empty());
-    config.add_install_id(file.path());
+    config.add_install_id(&file);
 
-    let saved = Config::load_existing(file.path()).unwrap();
+    let saved = Config::load_existing(&file).unwrap();
     assert!(!saved.install_id.is_empty());
     assert_eq!(saved.install_id, config.install_id);
     assert!(!saved.user.fail_open);
