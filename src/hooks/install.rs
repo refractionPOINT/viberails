@@ -139,7 +139,11 @@ fn install_hooks_for_provider(
         return results;
     };
 
-    let provider = match factory.create() {
+    let provider = factory.create().and_then(|provider| {
+        provider.check_host()?;
+        Ok(provider)
+    });
+    let provider = match provider {
         Ok(p) => p,
         Err(e) => {
             results.push(InstallResult {

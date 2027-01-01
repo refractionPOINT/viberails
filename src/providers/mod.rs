@@ -16,6 +16,7 @@ pub mod discovery;
 pub mod gemini;
 mod hook_file;
 pub(crate) use hook_file::write_text;
+mod host_version;
 pub mod openclaw;
 pub mod opencode;
 pub mod registry;
@@ -237,6 +238,12 @@ pub trait LLmProviderTrait: Display {
     fn install(&self, hook_type: &str) -> Result<()>;
     fn uninstall(&self, hook_type: &str) -> Result<()>;
     fn list(&self) -> Result<Vec<HookEntry>>;
+
+    /// Fails when the tool on this machine is too old to run the hooks. Called
+    /// before `install`, which may remove what an older version did run.
+    fn check_host(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// Updates what an earlier version installed, if it is installed and does not
     /// work as it should, and returns whether it did. The user did not ask for

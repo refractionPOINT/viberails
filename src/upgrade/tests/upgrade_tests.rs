@@ -1,5 +1,5 @@
-use std::fs;
 use std::time::Duration;
+use std::{fs, path::Path};
 
 use tempfile::TempDir;
 
@@ -108,8 +108,10 @@ fn test_atomic_replace_binary_cleans_temp_on_failure() {
 #[test]
 fn test_upgrade_binary_path_is_random() {
     // Call twice and verify different paths
-    let path1 = upgrade_binary_path().expect("Failed to get upgrade path 1");
-    let path2 = upgrade_binary_path().expect("Failed to get upgrade path 2");
+    let dir = Path::new("installed");
+    let path1 = upgrade_binary_path(dir);
+    let path2 = upgrade_binary_path(dir);
+    assert_eq!(path1.parent(), Some(dir));
 
     // Paths should be different due to random suffix
     assert_ne!(path1, path2, "Upgrade paths should have random suffixes");

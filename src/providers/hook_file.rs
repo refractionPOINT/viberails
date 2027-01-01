@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use log::warn;
 use serde_json::Value;
 use tempfile::NamedTempFile;
 
@@ -49,8 +50,12 @@ pub(crate) fn write_text(path: &Path, content: &str) -> Result<()> {
             .with_context(|| format!("Unable to set permissions for {}", target.display()))?;
     }
 
-    temp.persist(&target)
-        .with_context(|| format!("Unable to write {}", target.display()))?;
+    // A file that is mounted on its own, in a container, can only be written in place
+    if let Err(e) = temp.persist(&target) {
+        warn!("Unable to replace {}: {e}", target.display());
+        fs::write(&target, content)
+            .with_context(|| format!("Unable to write {}", target.display()))?;
+    }
     Ok(())
 }
 

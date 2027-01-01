@@ -376,9 +376,9 @@ fn show_menu() -> (bool, Result<()>) {
 ///
 /// Hook callbacks must exit quickly since the AI tool waits for them, so they
 /// only ever start the upgrade in the background.
-fn keep_up_to_date(is_callback: bool) {
-    match refresh_hooks() {
-        Ok(updated) if !updated.is_empty() && !is_callback => {
+fn keep_up_to_date(is_callback: bool, is_upgrade: bool) {
+    match refresh_hooks(is_callback) {
+        Ok(updated) if !updated.is_empty() => {
             eprintln!(
                 "Updated the {PROJECT_NAME} hooks of {}. Restart these tools, and see \
                  `/hooks` in Codex: it does not run new hooks until you approve them.",
@@ -389,7 +389,8 @@ fn keep_up_to_date(is_callback: bool) {
         Err(e) => warn!("unable to update the hooks: {e:#}"),
     }
 
-    if !is_auto_upgrade_enabled() {
+    // The upgrade command may have started one, which another would get in the way of
+    if is_upgrade || !is_auto_upgrade_enabled() {
         return;
     }
 
@@ -425,6 +426,7 @@ fn main() -> Result<()> {
     // and recreate config files we just removed.
     // Tracks both CLI (Command::UninstallAll) and TUI menu (show_menu returns true).
     let mut is_uninstall_all = matches!(args.command, Some(Command::UninstallAll { .. }));
+    let is_upgrade = matches!(args.command, Some(Command::Upgrade { .. }));
 
     if is_callback {
         // Not being able to log is no reason to leave a tool use unchecked
@@ -513,7 +515,7 @@ fn main() -> Result<()> {
 
     // Skip after uninstall-all - would undo the cleanup by re-downloading the binary.
     if !is_uninstall_all {
-        keep_up_to_date(is_callback);
+        keep_up_to_date(is_callback, is_upgrade);
     }
 
     ret

@@ -117,7 +117,7 @@ Hooks are installed once per machine, in your home directory, and apply to every
 
 #### OpenAI Codex CLI: approve the hooks
 
-Codex does not run a hook until you approve it. After `viberails install`, start `codex`, enter `/hooks`, and trust the Viberails hooks. **Until then nothing is checked, and `codex exec` does not tell you so.** The hooks are in `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`).
+Codex does not run a hook until you approve it. After `viberails install`, start `codex`, enter `/hooks`, and trust the Viberails hooks. **Until then nothing is checked, and `codex exec` does not tell you so.** The hooks are in `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), and need Codex 0.124.0 or later.
 
 #### GitHub Copilot CLI: clean up older installs
 
@@ -191,7 +191,7 @@ Configuration can be modified with `viberails configure`, or by editing `config.
 
 ### When the Cloud Does Not Respond
 
-Each tool call waits up to 5 seconds for an answer. After two calls in a row without one, Viberails stops asking for 30 seconds so that your assistant isn't slowed down by an outage. Until the cloud responds again, tool calls are allowed or blocked at once, depending on **Fail Open**.
+Each tool call waits up to 5 seconds for an answer. After two calls in a row without one (calls over 64 KB do not count), Viberails stops asking for 30 seconds so that your assistant isn't slowed down by an outage. Until the cloud responds again, tool calls are allowed or blocked at once, depending on **Fail Open**.
 
 ### Disabling Auto-Upgrade
 

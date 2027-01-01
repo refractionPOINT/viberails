@@ -7,13 +7,14 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use log::{debug, info, warn};
+use semver::Version;
 use serde_json::{Value, json};
 
 use crate::common::PROJECT_NAME;
 use crate::hooks::binary_location;
 use crate::providers::discovery::{DiscoveryResult, ProviderDiscovery, ProviderFactory};
 use crate::providers::hook_file::{powershell_command, read_json, sh_command, write_json};
-use crate::providers::{HookAnswer, HookDecision, HookEntry, LLmProviderTrait};
+use crate::providers::{HookAnswer, HookDecision, HookEntry, LLmProviderTrait, host_version};
 
 /// Supported hooks for GitHub Copilot CLI
 /// Based on <https://docs.github.com/en/copilot/reference/hooks-configuration>
@@ -27,6 +28,9 @@ use crate::providers::{HookAnswer, HookDecision, HookEntry, LLmProviderTrait};
 pub const COPILOT_HOOKS: &[&str] = &["PreToolUse", "UserPromptSubmit"];
 
 const CALLBACK: &str = "copilot-callback";
+
+/// The first version with this format of the payload, for hooks of the user.
+const MIN_VERSION: Version = Version::new(1, 0, 21);
 
 /// Discovery implementation for GitHub Copilot CLI.
 pub struct CopilotDiscovery;
@@ -298,6 +302,10 @@ impl Display for Copilot {
 }
 
 impl LLmProviderTrait for Copilot {
+    fn check_host(&self) -> Result<()> {
+        host_version::require("GitHub Copilot CLI", "copilot", &MIN_VERSION)
+    }
+
     fn install(&self, hook_type: &str) -> Result<()> {
         info!("Installing {hook_type} in {}", self.hooks_file.display());
 

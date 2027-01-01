@@ -1,10 +1,6 @@
 use std::fmt::Display;
 use std::io::Write;
-use std::process::{Command, Stdio};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use log::{info, warn};
@@ -16,7 +12,7 @@ use tempfile::NamedTempFile;
 use crate::common::PROJECT_NAME;
 use crate::hooks::{binary_location, safe_remove_file};
 use crate::providers::discovery::{DiscoveryResult, ProviderDiscovery, ProviderFactory};
-use crate::providers::{HookEntry, LLmProviderTrait};
+use crate::providers::{HookEntry, LLmProviderTrait, host_version};
 
 #[derive(Embed)]
 #[folder = "resources/opencode/"]
@@ -52,43 +48,6 @@ pub const OPENCODE_HOOKS: &[&str] = &["plugin"];
 /// The oldest `OpenCode` the plugin works with. Earlier ones ignore it, or do
 /// not start at all.
 const MIN_VERSION: Version = Version::new(1, 3, 4);
-
-/// The version of the `opencode` in the path, if there is one that tells.
-fn host_version() -> Option<Version> {
-    // On Windows, npm installs a script, which its bare name does not find
-    let names: &[&str] = if cfg!(windows) {
-        &["opencode", "opencode.cmd"]
-    } else {
-        &["opencode"]
-    };
-
-    let version = names.iter().find_map(|name| version_of(name.as_ref()));
-    if version.is_none() {
-        warn!("Unable to tell the version of OpenCode, assuming {MIN_VERSION} or later");
-    }
-    version
-}
-
-pub(crate) fn version_of(program: &Path) -> Option<Version> {
-    let output = Command::new(program)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    parse_host_version(&String::from_utf8_lossy(&output.stdout))
-}
-
-/// Parses `1.19.6`, or `opencode v2.7.0` since 2.x.
-pub(crate) fn parse_host_version(output: &str) -> Option<Version> {
-    let version = output.split_whitespace().last()?;
-    Version::parse(version.trim_start_matches('v')).ok()
-}
-
-/// Whether the plugin would do harm in this version. Development builds have
-/// version 0.0.0, and are recent.
-pub(crate) fn is_too_old(version: &Version) -> bool {
-    (version.major, version.minor, version.patch) != (0, 0, 0) && *version < MIN_VERSION
-}
 
 /// Discovery implementation for `OpenCode`.
 pub struct OpenCodeDiscovery;
@@ -415,12 +374,6 @@ impl LLmProviderTrait for OpenCode {
             ));
         }
 
-        if let Some(version) = host_version().filter(is_too_old) {
-            return Err(anyhow!(
-                "OpenCode {version} is too old, upgrade it to {MIN_VERSION} or later"
-            ));
-        }
-
         let parent = self
             .plugin_file
             .parent()
@@ -463,12 +416,17 @@ impl LLmProviderTrait for OpenCode {
         safe_remove_file(&self.plugin_file)
     }
 
+    fn check_host(&self) -> Result<()> {
+        host_version::require("OpenCode", "opencode", &MIN_VERSION)
+    }
+
     fn refresh(&self) -> Result<bool> {
         let outdated = match self.read_our_plugin() {
             Some(contents) => contents != self.render_plugin()?,
             None => false,
         };
         if outdated {
+            self.check_host()?;
             self.install("plugin")?;
         }
         Ok(outdated)

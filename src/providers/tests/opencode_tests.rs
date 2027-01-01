@@ -5,9 +5,7 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 use crate::common::PROJECT_NAME;
-use crate::providers::opencode::{
-    OPENCODE_HOOKS, OpenCode, OpenCodeDiscovery, is_too_old, parse_host_version, version_of,
-};
+use crate::providers::opencode::{OPENCODE_HOOKS, OpenCode, OpenCodeDiscovery};
 use crate::providers::{LLmProviderTrait, ProviderDiscovery};
 
 const PROGRAM: &str = "/usr/bin/test-program";
@@ -185,42 +183,6 @@ fn test_refresh_updates_only_our_installed_plugin() {
         std::fs::read_to_string(opencode.plugin_file()).unwrap(),
         opencode.render_plugin().unwrap()
     );
-}
-
-#[test]
-fn test_host_version() {
-    for (output, too_old) in [
-        ("1.19.6\n", false),
-        ("opencode v2.7.0\n", false),
-        ("1.3.4", false),
-        ("1.3.3", true),
-        ("1.2.27\n", true),
-        ("0.15.31\n", true),
-        ("0.0.0-dev-202612301234", false),
-    ] {
-        assert_eq!(
-            is_too_old(&parse_host_version(output).unwrap()),
-            too_old,
-            "{output}"
-        );
-    }
-    assert!(parse_host_version("").is_none());
-    assert!(parse_host_version("unknown command").is_none());
-}
-
-#[test]
-fn test_version_of_a_missing_program() {
-    let dir = tempfile::tempdir().unwrap();
-    assert!(version_of(&dir.path().join("opencode")).is_none());
-}
-
-#[cfg(windows)]
-#[test]
-fn test_version_of_the_script_npm_installs() {
-    let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("opencode.cmd");
-    std::fs::write(&script, "@echo 1.2.27\r\n").unwrap();
-    assert_eq!(version_of(&script).unwrap().to_string(), "1.2.27");
 }
 
 #[test]

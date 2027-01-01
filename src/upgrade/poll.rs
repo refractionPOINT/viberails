@@ -24,7 +24,10 @@ use tiny_http::StatusCode;
 
 use super::UpgradeConfig;
 use crate::{
-    common::{EXECUTABLE_EXT, EXECUTABLE_NAME, PROJECT_NAME, PROJECT_VERSION, user_agent},
+    common::{
+        EXECUTABLE_EXT, EXECUTABLE_NAME, PROJECT_NAME, PROJECT_VERSION, user_agent,
+        validated_binary_dir,
+    },
     default::get_embedded_default,
     hooks::binary_location,
 };
@@ -740,20 +743,17 @@ fn stop_sharing_stdio() {
 /// Uses a random suffix to prevent pre-placement attacks where an attacker
 /// could place a malicious binary at a predictable path.
 ///
-/// Parameters: None
+/// Parameters:
+///   - `dir`: Where viberails is installed. Not where the running binary is: that
+///     one may be reached through a link, in a directory we cannot write to.
 ///
 /// Returns: Path with random suffix for upgrade binary
-pub(super) fn upgrade_binary_path() -> Result<PathBuf> {
-    let exe_path = env::current_exe()?;
-    let parent = exe_path
-        .parent()
-        .context("Unable to get parent directory of current executable")?;
-
+pub(super) fn upgrade_binary_path(dir: &Path) -> PathBuf {
     // Generate random suffix to prevent predictable path attacks
     let random_suffix: u32 = rand::rng().random();
-    Ok(parent.join(format!(
+    dir.join(format!(
         "{PROJECT_NAME}_upgrade_{random_suffix:08x}{EXECUTABLE_EXT}"
-    )))
+    ))
 }
 
 /// Cleans up any previous upgrade binaries.
@@ -765,16 +765,12 @@ pub(super) fn upgrade_binary_path() -> Result<PathBuf> {
 ///
 /// Returns: Nothing (failures are silently ignored)
 pub(super) fn previous_upgrade_cleanup() {
-    let Ok(exe_path) = env::current_exe() else {
-        return;
-    };
-
-    let Some(parent) = exe_path.parent() else {
+    let Ok(dir) = validated_binary_dir() else {
         return;
     };
 
     // Read directory and find upgrade binaries
-    let Ok(entries) = fs::read_dir(parent) else {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
 
@@ -805,7 +801,7 @@ pub(super) fn spawn_upgrade_with_force(force: bool) -> Result<()> {
     // We can't upgrade ourselves because Windows locks the current executable.
     // We have to make a copy of ourselves and run the upgrade from there.
     let src = env::current_exe()?;
-    let dst = upgrade_binary_path()?;
+    let dst = upgrade_binary_path(&validated_binary_dir()?);
 
     fs::copy(&src, &dst)?;
 

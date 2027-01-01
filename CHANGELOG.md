@@ -47,7 +47,9 @@ All notable changes to viberails will be documented in this file.
 - **Upgrades only move forward.** The published version (`v1.0.8`) was compared as text with
   the running one (`1.0.8`), which never match: every check downloaded and reinstalled the
   same version, and a newer build was replaced by an older release. Versions are now compared
-  as versions. `viberails upgrade --force` still installs whatever is published.
+  as versions. `viberails upgrade --force` still installs whatever is published, and is no
+  longer undone by the automatic check that followed it.
+- An installation whose binary is a link into a directory that cannot be written to is upgraded.
 
 - **GitHub Copilot CLI hooks no longer break Copilot for teammates.** They were written to
   `.github/hooks/hooks.json` in the repository, with the path of the binary in one person's
@@ -67,7 +69,7 @@ All notable changes to viberails will be documented in this file.
 - **OpenAI Codex CLI commands can now be blocked.** viberails was installed as the `notify`
   program, which Codex only runs at the end of a turn: nothing was ever checked beforehand.
   It now uses Codex's hooks (`PreToolUse`, `UserPromptSubmit` and `Stop`) in
-  `~/.codex/hooks.json`.
+  `~/.codex/hooks.json`. Requires Codex 0.124.0 or later.
   - **Codex asks you to approve new hooks**: start `codex`, enter `/hooks` and trust them.
   - `install` replaced a `notify` program you had set up, and dropped the comments of
     `config.toml`. It now only removes its own `notify` line, and leaves the rest as it is.
@@ -84,14 +86,17 @@ All notable changes to viberails will be documented in this file.
   replaced the binary, and left the files in the AI tools as they were. The first run of a new
   version now updates those that are installed, and tries again once an hour if one cannot be.
   It does not for GitHub Copilot CLI: run `viberails install` again there, since the new hooks
-  apply to all your repositories.
+  apply to all your repositories. The next `viberails` command you run tells which tools were
+  updated, as some have to be restarted, and Codex asks for your approval.
+- **`install` leaves a tool alone when its version is too old for the new hooks.** It says which
+  version is needed, and keeps what an earlier viberails installed.
 - **Installations in a home directory that is reached through a link are upgraded too.** On
   Linux, running `viberails install` again there also removed the binary.
 
 - **An unresponsive cloud no longer holds up every tool call.** Each call waited 10 seconds.
   The wait is now 5 seconds, and after two calls in a row without an answer the cloud is left
   alone for 30 seconds: tool calls are then allowed or blocked at once, depending on `fail_open`.
-  Notifications that time out, such as long answers on a slow connection, do not count.
+  Requests over 64 KB that time out do not count, as the connection may just be slow.
 - **`fail_open: false` now also holds when the setup is broken.** A missing team, an unusable
   team URL, a damaged `config.json` or an unreadable event made the hook exit with an error,
   which AI tools treat as "go ahead". The tool use is now blocked, with the cause.
@@ -99,7 +104,12 @@ All notable changes to viberails will be documented in this file.
   rejected, which turned all checks off. So is one saved as UTF-16, or as UTF-8 with a BOM, as
   PowerShell does.
 - `"auto_upgrade": false` holds even when there is a mistake elsewhere in `config.json`.
-- Events written on several lines are accepted.
+- Events written on several lines are accepted, and so are those with half of an emoji, which
+  were not checked.
+- A configuration directory that is read-only, or belongs to an administrator, can be used.
+- **The starter detection rules cover the current tools.** They missed the shell of OpenCode 2.x,
+  file changes made with a patch (Codex, OpenCode 2.x), and the new hook files of Codex and
+  Copilot. Only teams created from now on get them: the rules of existing teams do not change.
 - The team URL, which contains the secret, is no longer part of an error message.
 
 - **OpenCode provider now works.** It was registered and offered in the installer, but

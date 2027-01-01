@@ -140,6 +140,8 @@ struct Sandbox {
     root: PathBuf,
     /// Where viberails is told that it is installed.
     bin: PathBuf,
+    /// Where Codex is configured.
+    codex: PathBuf,
 }
 
 impl Sandbox {
@@ -160,10 +162,12 @@ impl Sandbox {
         )
         .expect("write config");
         let bin = root.join("bin");
+        let codex = root.join("home").join(".codex");
         Self {
             _dir: dir,
             root,
             bin,
+            codex,
         }
     }
 
@@ -189,6 +193,31 @@ impl Sandbox {
         self.root.join("config").join("config.json")
     }
 
+    /// Configures Codex the way earlier versions of viberails did.
+    fn add_old_codex_integration(&self) {
+        std::fs::create_dir_all(&self.codex).expect("create codex dir");
+        let program = format!("/old/viberails{}", std::env::consts::EXE_SUFFIX);
+        std::fs::write(
+            self.codex.join("config.toml"),
+            format!("notify = ['{program}', 'codex-callback']\n"),
+        )
+        .expect("write codex config");
+    }
+
+    /// As if a tool use had timed out this long ago.
+    fn add_cloud_failure(&self, age: u64) {
+        let last_failure = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+            - age;
+        std::fs::write(
+            self.root.join("data").join("cloud_outage.json"),
+            json!({ "failures": 1, "last_failure": last_failure }).to_string(),
+        )
+        .expect("write outage state");
+    }
+
     fn upgrade_state(&self) -> Option<Value> {
         let data = std::fs::read(self.root.join("data").join("upgrade_state.json")).ok()?;
         serde_json::from_slice(&data).ok()
@@ -204,7 +233,7 @@ impl Sandbox {
             .env("VIBERAILS_CONFIG_DIR", self.root.join("config"))
             .env("VIBERAILS_DATA_DIR", self.root.join("data"))
             .env("VIBERAILS_BIN_DIR", &self.bin)
-            .env("CODEX_HOME", self.root.join("home").join(".codex"))
+            .env("CODEX_HOME", &self.codex)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -514,6 +543,45 @@ fn damaged_config_with_fail_closed_blocks_tools_only() {
 }
 
 #[test]
+fn damaged_config_blocks_nothing_when_audit_tool_use_is_off() {
+    let mut settings = user(false);
+    settings["audit_tool_use"] = json!(false);
+    let sandbox = Sandbox::new(&settings, OID, &unreachable_hook_url());
+    let file = sandbox.config_file();
+    let config = std::fs::read_to_string(&file).expect("read config");
+    std::fs::write(&file, config.trim_end().trim_end_matches('}')).expect("damage config");
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert!(!out.status.success());
+    assert_eq!(stdout(&out), "");
+}
+
+/// It can belong to an administrator, or be on a read-only disk.
+#[cfg(target_os = "macos")]
+#[test]
+fn config_directory_whose_permissions_cannot_be_changed_is_used() {
+    let cloud = MockCloud::start(200, r#"{"success":false}"#);
+    let sandbox = Sandbox::new(&user(false), OID, &cloud.hook_url());
+    let chflags = |flag| {
+        Command::new("chflags")
+            .args([flag, "config"])
+            .current_dir(&sandbox.root)
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+
+    assert!(chflags("uchg"));
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+    assert!(chflags("nouchg"));
+
+    assert_success(&out);
+    let reason = block_answer(&out)["reason"].to_string();
+    assert!(!reason.contains("could not check"), "{reason}");
+    assert_eq!(cloud.requests().len(), 1);
+}
+
+#[test]
 fn unusable_event_with_fail_closed_blocks_if_it_is_a_tool_use() {
     let cloud = MockCloud::start(200, r#"{"success":true}"#);
     let sandbox = Sandbox::new(&user(false), OID, &cloud.hook_url());
@@ -527,6 +595,23 @@ fn unusable_event_with_fail_closed_blocks_if_it_is_a_tool_use() {
     let out = sandbox.run(&["claude-callback"], r#"{"hook_event_name":"Stop","#);
     assert!(!out.status.success());
     assert_eq!(stdout(&out), "");
+}
+
+/// JavaScript writes half of an emoji that way, and JSON parsers refuse it.
+#[test]
+fn half_a_surrogate_pair_does_not_hide_a_tool_use() {
+    let cloud = MockCloud::start(200, r#"{"success":false}"#);
+    let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+
+    let out = sandbox.run(
+        &["claude-callback"],
+        r#"{"tool_name":"Bash","tool_input":{"command":"rm x # \ud83d"}}"#,
+    );
+
+    assert_success(&out);
+    assert_eq!(block_answer(&out)["decision"], "block");
+    let sent = cloud.requests()[0].json();
+    assert_eq!(sent["auth"]["tool_input"]["command"], "rm x # \u{fffd}");
 }
 
 #[test]
@@ -619,16 +704,7 @@ fn unresponsive_cloud_does_not_hold_up_every_tool_use() {
 
     for fail_open in [true, false] {
         let sandbox = Sandbox::new(&user(fail_open), OID, &url);
-        // As if the previous tool use had already timed out.
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_secs();
-        std::fs::write(
-            sandbox.root.join("data").join("cloud_outage.json"),
-            json!({ "failures": 1, "last_failure": now }).to_string(),
-        )
-        .expect("write outage state");
+        sandbox.add_cloud_failure(0);
 
         let start = Instant::now();
         let first = sandbox.run(&["claude-callback"], &line(&tool_use()));
@@ -824,6 +900,30 @@ fn codex_unusable_hook_url_with_fail_open_is_not_an_error() {
 
 // ---- upgrade check from hooks ----
 
+/// Its upload may just be slow, which says nothing of the next tool use.
+#[test]
+fn large_tool_use_without_an_answer_does_not_pause_the_checks() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind unresponsive cloud");
+    let port = listener.local_addr().expect("address").port();
+    let url = format!("http://127.0.0.1:{port}/{OID}/viberails-adapter/{SECRET}");
+    let sandbox = Sandbox::new(&user(false), OID, &url);
+    sandbox.add_cloud_failure(10);
+
+    let mut large = tool_use();
+    large["tool_input"]["command"] = json!("x".repeat(100 * 1024));
+    let out = sandbox.run(&["claude-callback"], &line(&large));
+    let reason = block_answer(&out)["reason"].to_string();
+    assert!(
+        reason.contains("Failed to connect to hook server"),
+        "{reason}"
+    );
+
+    let state = std::fs::read(sandbox.root.join("data").join("cloud_outage.json"))
+        .expect("read outage state");
+    let state: Value = serde_json::from_slice(&state).expect("outage state should be JSON");
+    assert_eq!(state["failures"], 1);
+}
+
 fn user_with_auto_upgrade() -> Value {
     let mut settings = user(true);
     settings["auto_upgrade"] = json!(true);
@@ -892,6 +992,33 @@ fn hook_does_not_check_when_auto_upgrade_is_off_in_a_damaged_config() {
     assert!(sandbox.upgrade_state().is_none());
 }
 
+/// Each tool use would start another one.
+#[test]
+fn hook_does_not_start_an_upgrade_it_cannot_record() {
+    let cloud = MockCloud::start(200, r#"{"success":true}"#);
+    let sandbox = Sandbox::new(&user_with_auto_upgrade(), OID, &cloud.hook_url());
+    let state = sandbox.root.join("data").join("upgrade_state.json");
+    std::fs::create_dir(&state).expect("prevent writing the state");
+
+    assert_success(&sandbox.run_installed(&["claude-callback"], &line(&tool_use())));
+
+    let files = std::fs::read_dir(&sandbox.bin).expect("read bin dir");
+    assert_eq!(files.count(), 1, "a copy to upgrade from was made");
+}
+
+/// The check could start an upgrade that gets in the way of the one asked for.
+#[test]
+fn upgrade_command_is_not_followed_by_the_automatic_check() {
+    let sandbox = Sandbox::new(&user_with_auto_upgrade(), OID, &unreachable_hook_url());
+
+    assert_success(&sandbox.run_installed(&["upgrade"], ""));
+
+    let last_poll = sandbox
+        .upgrade_state()
+        .and_then(|state| state["last_poll"].as_u64());
+    assert_eq!(last_poll.unwrap_or_default(), 0);
+}
+
 /// The system may tell the running binary its path without the links in it.
 #[cfg(unix)]
 #[test]
@@ -903,7 +1030,14 @@ fn installation_reached_through_a_link_is_kept_up_to_date() {
 
     assert_success(&sandbox.run_installed(&["claude-callback"], &line(&tool_use())));
     assert!(sandbox.upgrade_state().is_some());
-    assert!(sandbox.root.join("data").join("hooks_version").exists());
+    let updated = std::fs::read_dir(sandbox.root.join("data"))
+        .expect("read data dir")
+        .flatten()
+        .any(|entry| {
+            let name = entry.file_name();
+            name.to_string_lossy().starts_with("hooks_version")
+        });
+    assert!(updated);
 
     // Installing from there again must not remove the binary
     let out = sandbox.run_installed(&["install", "--providers", "codex"], "");
@@ -917,17 +1051,8 @@ fn installation_reached_through_a_link_is_kept_up_to_date() {
 fn first_hook_of_a_new_version_updates_the_installed_integrations() {
     let cloud = MockCloud::start(200, r#"{"success":true}"#);
     let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
-    let codex = sandbox.root.join("home").join(".codex");
-    let hooks = codex.join("hooks.json");
-    std::fs::create_dir_all(&codex).expect("create codex dir");
-    std::fs::write(
-        codex.join("config.toml"),
-        format!(
-            "notify = ['/old/viberails{}', 'codex-callback']\n",
-            std::env::consts::EXE_SUFFIX
-        ),
-    )
-    .expect("write codex config");
+    let hooks = sandbox.codex.join("hooks.json");
+    sandbox.add_old_codex_integration();
 
     // A binary that is not the installed one leaves the tools alone.
     assert_success(&sandbox.run(&["claude-callback"], &line(&tool_use())));
@@ -942,4 +1067,38 @@ fn first_hook_of_a_new_version_updates_the_installed_integrations() {
     std::fs::remove_file(&hooks).expect("remove hooks");
     assert_success(&sandbox.run_installed(&["claude-callback"], &line(&tool_use())));
     assert!(!hooks.exists());
+}
+
+#[test]
+fn update_by_a_hook_is_told_by_the_next_command() {
+    let cloud = MockCloud::start(200, r#"{"success":true}"#);
+    let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+    sandbox.add_old_codex_integration();
+
+    let out = sandbox.run_installed(&["claude-callback"], &line(&tool_use()));
+    assert!(!stderr(&out).contains("Codex"), "{}", stderr(&out));
+
+    let out = sandbox.run_installed(&["list"], "");
+    assert!(
+        stderr(&out).contains("`/hooks` in Codex"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = sandbox.run_installed(&["list"], "");
+    assert!(!stderr(&out).contains("Codex"), "{}", stderr(&out));
+}
+
+/// `CODEX_HOME` may only be set in the shell that Codex is started from.
+#[test]
+fn integration_in_another_place_is_updated_too() {
+    let cloud = MockCloud::start(200, r#"{"success":true}"#);
+    let mut sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+    assert_success(&sandbox.run_installed(&["claude-callback"], &line(&tool_use())));
+
+    sandbox.codex = sandbox.root.join("codex");
+    sandbox.add_old_codex_integration();
+    assert_success(&sandbox.run_installed(&["claude-callback"], &line(&tool_use())));
+
+    assert!(sandbox.codex.join("hooks.json").exists());
 }

@@ -192,6 +192,23 @@ fn test_install_and_uninstall_remove_the_old_notify() {
 }
 
 #[test]
+fn test_damaged_hooks_do_not_hide_the_old_notify() {
+    let dir = tempfile::tempdir().unwrap();
+    let codex = make_codex(dir.path());
+    let config = dir.path().join("config.toml");
+    fs::write(dir.path().join("hooks.json"), "{").unwrap();
+    fs::write(
+        &config,
+        format!("notify = [\"/usr/bin/{EXECUTABLE_NAME}\", \"codex-callback\"]\n"),
+    )
+    .unwrap();
+
+    assert_eq!(codex.list().unwrap().len(), 1);
+    assert!(codex.uninstall("PreToolUse").is_err());
+    assert!(!fs::read_to_string(&config).unwrap().contains("notify"));
+}
+
+#[test]
 fn test_refresh_adds_the_hooks_of_an_earlier_install() {
     let dir = tempfile::tempdir().unwrap();
     let codex = make_codex(dir.path());

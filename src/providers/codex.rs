@@ -4,6 +4,7 @@ use std::{fs, io::ErrorKind};
 
 use anyhow::{Context, Result, anyhow};
 use log::{info, warn};
+use semver::Version;
 use serde_json::{Value, json};
 use toml::de::{DeTable, DeValue};
 
@@ -11,13 +12,16 @@ use crate::common::{EXECUTABLE_NAME, PROJECT_NAME};
 use crate::hooks::binary_location;
 use crate::providers::discovery::{DiscoveryResult, ProviderDiscovery, ProviderFactory};
 use crate::providers::hook_file::{cmd_command, read_json, sh_command, write_json, write_text};
-use crate::providers::{HookEntry, LLmProviderTrait};
+use crate::providers::{HookEntry, LLmProviderTrait, host_version};
 
 /// Supported hooks for Codex CLI
 /// Based on <https://developers.openai.com/codex/hooks>
 pub const CODEX_HOOKS: &[&str] = &["PreToolUse", "UserPromptSubmit", "Stop"];
 
 const CALLBACK: &str = "codex-callback";
+
+/// The first version where hooks are on by default, and see file changes.
+const MIN_VERSION: Version = Version::new(0, 124, 0);
 
 /// Discovery implementation for `OpenAI` Codex CLI.
 pub struct CodexDiscovery;
@@ -159,6 +163,27 @@ impl Codex {
         Ok(true)
     }
 
+    fn uninstall_hook(&self, hook_type: &str) -> Result<()> {
+        info!(
+            "Uninstalling {hook_type} from {}",
+            self.hooks_file.display()
+        );
+
+        if let Some(mut json) = read_json(&self.hooks_file)?
+            && uninstall_from(hook_type, &mut json)
+        {
+            if json == json!({ "hooks": {} }) {
+                fs::remove_file(&self.hooks_file)
+                    .with_context(|| format!("Unable to remove {}", self.hooks_file.display()))?;
+            } else {
+                write_json(&self.hooks_file, &json)?;
+            }
+        } else {
+            warn!("No {hook_type} hook in {}", self.hooks_file.display());
+        }
+        Ok(())
+    }
+
     /// Removes the `notify` program of earlier versions from `config.toml`.
     fn remove_notify(&self) -> Result<()> {
         let config = match fs::read_to_string(&self.config_file) {
@@ -253,6 +278,10 @@ impl Display for Codex {
 }
 
 impl LLmProviderTrait for Codex {
+    fn check_host(&self) -> Result<()> {
+        host_version::require("OpenAI Codex CLI", "codex", &MIN_VERSION)
+    }
+
     fn install(&self, hook_type: &str) -> Result<()> {
         info!("Installing {hook_type} in {}", self.hooks_file.display());
 
@@ -265,25 +294,10 @@ impl LLmProviderTrait for Codex {
     }
 
     fn uninstall(&self, hook_type: &str) -> Result<()> {
-        info!(
-            "Uninstalling {hook_type} from {}",
-            self.hooks_file.display()
-        );
-
-        if let Some(mut json) = read_json(&self.hooks_file)?
-            && uninstall_from(hook_type, &mut json)
-        {
-            if json == json!({ "hooks": {} }) {
-                fs::remove_file(&self.hooks_file)
-                    .with_context(|| format!("Unable to remove {}", self.hooks_file.display()))?;
-            } else {
-                write_json(&self.hooks_file, &json)?;
-            }
-        } else {
-            warn!("No {hook_type} hook in {}", self.hooks_file.display());
-        }
-
-        self.remove_notify()
+        // The one of an earlier version goes even if the hooks cannot be read
+        let uninstalled = self.uninstall_hook(hook_type);
+        self.remove_notify()?;
+        uninstalled
     }
 
     /// Adds the hooks next to the `notify` program. That one stays until the next
@@ -309,7 +323,12 @@ impl LLmProviderTrait for Codex {
     fn list(&self) -> Result<Vec<HookEntry>> {
         let mut entries = Vec::new();
 
-        let json = read_json(&self.hooks_file)?.unwrap_or_default();
+        // A damaged file must not hide the program of an earlier version, below
+        let json = read_json(&self.hooks_file).unwrap_or_else(|e| {
+            warn!("{e:#}");
+            None
+        });
+        let json = json.unwrap_or_default();
         for (hook_type, groups) in json
             .get("hooks")
             .and_then(Value::as_object)
