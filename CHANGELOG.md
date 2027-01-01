@@ -41,6 +41,14 @@ All notable changes to viberails will be documented in this file.
 
 ### Fixed
 
+- **Installations that only ever run hooks are now upgraded.** The upgrade check was skipped
+  for hooks, so it only happened when someone ran a `viberails` command by hand. Hooks now
+  start it in a detached process, at most once an hour, and never wait for it.
+- **Upgrades only move forward.** The published version (`v1.0.8`) was compared as text with
+  the running one (`1.0.8`), which never match: every check downloaded and reinstalled the
+  same version, and a newer build was replaced by an older release. Versions are now compared
+  as versions. `viberails upgrade --force` still installs whatever is published.
+
 - **OpenCode provider now works.** It was registered and offered in the installer, but
   installing it had no effect: nothing ever invoked `viberails opencode-callback`.
   - Wrote hooks into an `opencode.json` key (`plugins`, an object of `{enabled, command}`)

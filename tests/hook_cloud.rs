@@ -7,11 +7,11 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -158,7 +158,28 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str], stdin: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_viberails"))
+        self.run_program(Path::new(env!("CARGO_BIN_EXE_viberails")), args, stdin)
+    }
+
+    /// Run the binary from the place it is installed in, as real hooks do.
+    fn run_installed(&self, args: &[&str], stdin: &str) -> Output {
+        let program = self
+            .root
+            .join("bin")
+            .join(format!("viberails{}", std::env::consts::EXE_SUFFIX));
+        if !program.exists() {
+            std::fs::copy(env!("CARGO_BIN_EXE_viberails"), &program).expect("install viberails");
+        }
+        self.run_program(&program, args, stdin)
+    }
+
+    fn upgrade_state(&self) -> Option<Value> {
+        let data = std::fs::read(self.root.join("data").join("upgrade_state.json")).ok()?;
+        serde_json::from_slice(&data).ok()
+    }
+
+    fn run_program(&self, program: &Path, args: &[&str], stdin: &str) -> Output {
+        let mut child = Command::new(program)
             .args(args)
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("home"))
@@ -537,4 +558,62 @@ fn codex_unusable_hook_url_with_fail_open_is_not_an_error() {
     let out = sandbox.run(&["codex-callback", r#"{"type":"agent-turn-complete"}"#], "");
 
     assert_success(&out);
+}
+
+// ---- upgrade check from hooks ----
+
+fn user_with_auto_upgrade() -> Value {
+    let mut settings = user(true);
+    settings["auto_upgrade"] = json!(true);
+    settings
+}
+
+#[test]
+fn hook_starts_the_upgrade_check_without_holding_up_the_tool() {
+    let cloud = MockCloud::start(200, r#"{"success":true}"#);
+    let sandbox = Sandbox::new(&user_with_auto_upgrade(), OID, &cloud.hook_url());
+
+    // Returns once the hook's stdout and stderr are closed, as an AI tool waits
+    // for: a background process that kept them open would be noticed here.
+    let start = Instant::now();
+    let out = sandbox.run_installed(&["claude-callback"], &line(&tool_use()));
+    let elapsed = start.elapsed();
+
+    assert_success(&out);
+    assert_eq!(stdout(&out), "");
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+
+    let state = sandbox.upgrade_state().expect("the check was recorded");
+    assert!(state["last_poll"].as_u64().is_some_and(|ts| ts > 0));
+}
+
+#[test]
+fn hook_does_not_check_again_before_the_interval() {
+    let cloud = MockCloud::start(200, r#"{"success":true}"#);
+    let sandbox = Sandbox::new(&user_with_auto_upgrade(), OID, &cloud.hook_url());
+    let recent = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        - 60;
+    std::fs::write(
+        sandbox.root.join("data").join("upgrade_state.json"),
+        json!({ "last_poll": recent, "last_upgrade": 0 }).to_string(),
+    )
+    .expect("write upgrade state");
+
+    assert_success(&sandbox.run_installed(&["claude-callback"], &line(&tool_use())));
+
+    let state = sandbox.upgrade_state().expect("upgrade state");
+    assert_eq!(state["last_poll"], recent);
+}
+
+#[test]
+fn hook_does_not_check_when_auto_upgrade_is_off() {
+    let cloud = MockCloud::start(200, r#"{"success":true}"#);
+    let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+
+    assert_success(&sandbox.run_installed(&["claude-callback"], &line(&tool_use())));
+
+    assert!(sandbox.upgrade_state().is_none());
 }

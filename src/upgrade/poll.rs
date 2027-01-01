@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 use fs2::FileExt;
 use log::{info, warn};
 use rand::Rng;
+use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tiny_http::StatusCode;
@@ -43,6 +44,40 @@ struct ReleaseInfo {
     version: String,
     #[serde(default)]
     checksums: HashMap<String, String>,
+}
+
+/// Parses a version, with or without the leading `v` that git tags and
+/// `release.json` carry and the version compiled into the binary doesn't.
+///
+/// Parameters:
+///   - `version`: Version string (e.g. "v1.2.3" or "1.2.3")
+///
+/// Returns: The parsed version, None if it isn't one (e.g. a build without tags)
+fn parse_version(version: &str) -> Option<Version> {
+    let version = version.trim();
+    Version::parse(version.strip_prefix('v').unwrap_or(version)).ok()
+}
+
+/// Whether the published release is newer than the running version.
+///
+/// A version that can't be parsed is never an upgrade: replacing a build we
+/// can't place would just as well be a downgrade. `upgrade --force` still works.
+///
+/// Parameters:
+///   - `release`: Version announced by `release.json`
+///   - `current`: Version of the running binary
+///
+/// Returns: true if `release` is strictly newer than `current`
+pub(super) fn is_newer_release(release: &str, current: &str) -> bool {
+    match (parse_version(release), parse_version(current)) {
+        (Some(release), Some(current)) => release > current,
+        _ => false,
+    }
+}
+
+/// Whether two version strings name the same version, `v` prefix or not.
+fn is_same_version(a: &str, b: &str) -> bool {
+    a == b || matches!((parse_version(a), parse_version(b)), (Some(a), Some(b)) if a == b)
 }
 
 /// Returns the CPU architecture name for download URLs.
@@ -435,6 +470,38 @@ pub(super) fn atomic_replace_binary(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Verifies a downloaded binary against the checksum the release announces.
+///
+/// A missing checksum is a failure, unless `VB_ALLOW_MISSING_CHECKSUM` is set.
+///
+/// Parameters:
+///   - `release`: The release information the checksum is taken from
+///   - `artifact_name`: Name of the downloaded artifact
+///   - `binary`: Path of the downloaded binary
+///
+/// Returns: Ok(()) if the binary may be installed, Err otherwise
+fn verify_release_checksum(
+    release: &ReleaseInfo,
+    artifact_name: &str,
+    binary: &Path,
+) -> Result<()> {
+    if let Some(expected_hash) = release.checksums.get(artifact_name) {
+        return verify_checksum(binary, expected_hash);
+    }
+
+    if env::var(ENV_ALLOW_MISSING_CHECKSUM).is_err() {
+        bail!(
+            "No checksum available for {artifact_name}. This is a security risk. \
+             Set {ENV_ALLOW_MISSING_CHECKSUM}=1 to override (not recommended)."
+        );
+    }
+
+    warn!(
+        "No checksum available for {artifact_name}, proceeding anyway ({ENV_ALLOW_MISSING_CHECKSUM} is set)"
+    );
+    Ok(())
+}
+
 /// Downloads release info, compares versions, downloads new binary if needed,
 /// verifies checksum, and performs atomic replacement with rollback support.
 ///
@@ -480,15 +547,18 @@ pub(super) fn self_upgrade_with_force(force: bool, verbose: bool) -> Result<supe
         println!("Latest version:  {}", release.version);
     }
 
-    // Check if already on latest version (skip if force is set)
-    if release.version == PROJECT_VERSION && !force {
-        info!("Already on latest version {PROJECT_VERSION}");
+    // Only ever move forward (skip if force is set)
+    if !is_newer_release(&release.version, PROJECT_VERSION) && !force {
+        info!(
+            "Already on latest version {PROJECT_VERSION} (published: {})",
+            release.version
+        );
         return Ok(super::UpgradeResult::AlreadyLatest {
             version: PROJECT_VERSION.to_string(),
         });
     }
 
-    let is_reinstall = release.version == PROJECT_VERSION;
+    let is_reinstall = is_same_version(&release.version, PROJECT_VERSION);
     if is_reinstall {
         info!("Force upgrade: reinstalling version {PROJECT_VERSION}");
         if verbose {
@@ -513,22 +583,7 @@ pub(super) fn self_upgrade_with_force(force: bool, verbose: bool) -> Result<supe
     if verbose {
         println!("Verifying checksum...");
     }
-    if let Some(expected_hash) = release.checksums.get(&artifact_name) {
-        verify_checksum(&tmp_bin, expected_hash)?;
-    } else {
-        // Checksum missing - fail unless explicitly allowed
-        let allow_missing = env::var(ENV_ALLOW_MISSING_CHECKSUM).is_ok();
-        if allow_missing {
-            warn!(
-                "No checksum available for {artifact_name}, proceeding anyway ({ENV_ALLOW_MISSING_CHECKSUM} is set)"
-            );
-        } else {
-            bail!(
-                "No checksum available for {artifact_name}. This is a security risk. \
-                 Set {ENV_ALLOW_MISSING_CHECKSUM}=1 to override (not recommended)."
-            );
-        }
-    }
+    verify_release_checksum(&release, &artifact_name, &tmp_bin)?;
 
     let dst = binary_location()?;
 
@@ -643,6 +698,10 @@ fn spawn_detached(path: &Path, args: &[&str]) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const DETACHED_PROCESS: u32 = 0x00000008;
 
+    // The child would otherwise also inherit our own stdio handles, and a tool
+    // that waits for a hook's output to close would wait for the upgrade.
+    stop_sharing_stdio();
+
     Command::new(path)
         .args(args)
         .stdin(Stdio::null())
@@ -651,6 +710,29 @@ fn spawn_detached(path: &Path, args: &[&str]) -> Result<()> {
         .creation_flags(DETACHED_PROCESS)
         .spawn()?;
     Ok(())
+}
+
+/// Marks our standard handles as not inheritable by child processes.
+///
+/// A hook is started with pipes as stdio, which makes those handles inheritable.
+/// Redirecting a child's stdio doesn't stop it from getting a copy of them too.
+#[cfg(windows)]
+fn stop_sharing_stdio() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        if !handle.is_null() {
+            // SAFETY: the handle is one of our own, open for the process lifetime.
+            unsafe {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
 }
 
 /// Returns the path for the temporary upgrade binary.

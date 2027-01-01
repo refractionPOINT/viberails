@@ -12,7 +12,7 @@ use viberails::{
     ConfigureArgs, JoinTeamArgs, Logging, LoginArgs, MenuAction, PROJECT_NAME, PROJECT_VERSION,
     Providers, UpgradeResult, clean_debug_logs, codex_hook, configure, get_debug_log_path,
     get_menu_options, hook, install, is_authorized, is_auto_upgrade_enabled, is_browser_available,
-    join_team, list, login, open_browser, poll_upgrade, set_debug_mode, show_configuration,
+    join_team, list, login, open_browser, poll_upgrade, poll_upgrade_from_hook, set_debug_mode, show_configuration,
     tui::{MessageStyle, message_prompt, select_prompt, select_prompt_with_shortcuts, text_prompt},
     uninstall_all, uninstall_hooks, upgrade,
 };
@@ -475,16 +475,20 @@ fn main() -> Result<()> {
 
     //
     // This'll try to upgrade every x hours on exit (if enabled).
-    // Skip for hook callbacks - they must exit quickly to avoid blocking
-    // the AI tool (e.g., Claude Code waits for the hook process to exit).
+    // Hook callbacks must exit quickly since the AI tool waits for them, so they
+    // only ever start the check in the background.
     // Skip after uninstall-all - would undo the cleanup by re-downloading the binary.
     //
-    if !is_callback
-        && !is_uninstall_all
-        && is_auto_upgrade_enabled()
-        && let Err(e) = poll_upgrade()
-    {
-        warn!("upgrade failure: {e}");
+    if !is_uninstall_all && is_auto_upgrade_enabled() {
+        let polled = if is_callback {
+            poll_upgrade_from_hook()
+        } else {
+            poll_upgrade()
+        };
+
+        if let Err(e) = polled {
+            warn!("upgrade failure: {e}");
+        }
     }
 
     ret

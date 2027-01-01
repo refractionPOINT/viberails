@@ -380,3 +380,41 @@ fn test_get_arch_returns_valid_arch() {
         other => assert_eq!(arch, other),
     }
 }
+
+// -----------------------------------------------------------------------------
+// Version comparison
+// -----------------------------------------------------------------------------
+
+#[test]
+fn test_same_version_is_not_an_upgrade_despite_the_v_prefix() {
+    // release.json says "v1.0.8", the binary says "1.0.8".
+    assert!(!is_newer_release("v1.0.8", "1.0.8"));
+    assert!(!is_newer_release("1.0.8", "1.0.8"));
+}
+
+#[test]
+fn test_newer_release_is_an_upgrade() {
+    assert!(is_newer_release("v1.0.9", "1.0.8"));
+    assert!(is_newer_release("v2.0.0", "1.9.9"));
+    // Ordered as numbers, not as text
+    assert!(is_newer_release("v1.0.10", "1.0.9"));
+}
+
+#[test]
+fn test_older_release_is_not_an_upgrade() {
+    assert!(!is_newer_release("v1.0.8", "1.0.9"));
+    assert!(!is_newer_release("v1.0.9", "1.0.10"));
+}
+
+#[test]
+fn test_release_candidate_is_upgraded_to_its_release() {
+    assert!(is_newer_release("v1.1.0", "1.1.0-rc1"));
+    assert!(!is_newer_release("v1.1.0-rc1", "1.1.0"));
+}
+
+#[test]
+fn test_unknown_versions_are_never_an_upgrade() {
+    // build.rs falls back to "unknown" without git tags
+    assert!(!is_newer_release("v1.0.8", "unknown"));
+    assert!(!is_newer_release("latest", "1.0.8"));
+}

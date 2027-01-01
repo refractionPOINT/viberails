@@ -48,7 +48,7 @@ pub enum UpgradeResult {
 /// Checks if an upgrade should be performed and triggers it if needed.
 ///
 /// Called on program exit. Acquires the upgrade lock first, then checks if at
-/// least `DEF_UPGRADE_CHECK` (15 minutes) has elapsed since the last poll.
+/// least `DEF_UPGRADE_CHECK` (1 hour) has elapsed since the last poll.
 /// This avoids a TOCTOU race where multiple concurrent processes could all
 /// see `should_poll()` = true and redundantly hit the network.
 ///
@@ -82,6 +82,29 @@ pub fn poll_upgrade() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Checks for an upgrade at the end of a hook, without delaying the AI tool.
+///
+/// Hooks are the only thing most installations ever run, so this is what keeps
+/// them up to date. Until the interval has elapsed it costs one small file read.
+/// After that the whole check runs in a detached process: the hook itself never
+/// waits for the network, and the detached process doesn't hold its stdio open.
+///
+/// Parameters: None
+///
+/// Returns: `Ok(())` if there is nothing to do or the check was started
+pub fn poll_upgrade_from_hook() -> Result<()> {
+    if !UpgradeConfig::load().should_poll(&DEF_UPGRADE_CHECK) {
+        return Ok(());
+    }
+
+    // Any other binary (a development build) would upgrade in this process.
+    if binary_location()? != env::current_exe()? {
+        return Ok(());
+    }
+
+    poll_upgrade()
 }
 
 /// Performs the upgrade process.
