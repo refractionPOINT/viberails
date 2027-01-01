@@ -40,7 +40,11 @@ pub fn hook(provider: Providers) -> Result<()> {
             handler.is_tool_use(&value),
             handle(provider, handler.as_ref(), value),
         ),
-        Err(e) => (mentions_tool(&event.raw), Err(e)),
+        // What it is only matters when it may have to be blocked
+        Err(e) => (
+            blocks_unchecked_tools() && mentions_tool(event.raw, std::io::stdin().lock()),
+            Err(e),
+        ),
     };
 
     let Err(e) = ret else {
@@ -63,15 +67,19 @@ pub fn hook(provider: Providers) -> Result<()> {
     handler.report_failure(e)
 }
 
+/// The provider that handles an event.
+///
+/// Where the binary is installed only matters to install hooks. It is not looked
+/// up here, as a failure to find it would leave the tool use unchecked.
 fn handler(provider: Providers) -> Result<Box<dyn LLmProviderTrait>> {
     Ok(match provider {
-        Providers::ClaudeCode => Box::new(ClaudeCode::new()?),
-        Providers::Cursor => Box::new(Cursor::new()?),
-        Providers::GeminiCli => Box::new(Gemini::new()?),
-        Providers::OpenCode => Box::new(OpenCode::new()?),
-        Providers::OpenClaw => Box::new(OpenClaw::new()?),
-        Providers::Copilot => Box::new(Copilot::new()?),
-        Providers::Codex => Box::new(Codex::new()?),
+        Providers::ClaudeCode => Box::new(ClaudeCode::with_custom_path(PROJECT_NAME)?),
+        Providers::Cursor => Box::new(Cursor::with_custom_path(PROJECT_NAME)?),
+        Providers::GeminiCli => Box::new(Gemini::with_custom_path(PROJECT_NAME)?),
+        Providers::OpenCode => Box::new(OpenCode::with_custom_path(PROJECT_NAME)?),
+        Providers::OpenClaw => Box::new(OpenClaw::with_custom_path(PROJECT_NAME)),
+        Providers::Copilot => Box::new(Copilot::with_custom_path(PROJECT_NAME)?),
+        Providers::Codex => Box::new(Codex::with_custom_path(PROJECT_NAME)?),
     })
 }
 

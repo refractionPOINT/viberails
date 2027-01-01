@@ -13,6 +13,7 @@ use crate::{
     PROJECT_NAME,
     common::project_config_dir,
     hooks::{binary_location, install_binary},
+    providers::write_text,
 };
 
 use colored::Colorize;
@@ -97,7 +98,8 @@ impl Default for UserConfig {
 pub struct Config {
     #[serde(default)]
     pub user: UserConfig,
-    #[serde(default = "new_install_id")]
+    /// Empty when it was left out, until `load` gives it a value.
+    #[serde(default)]
     pub install_id: String,
     #[serde(default)]
     pub org: LcOrg,
@@ -109,13 +111,27 @@ fn new_install_id() -> String {
 
 impl Config {
     pub(crate) fn load_existing(config_file: &Path) -> Result<Self> {
-        let config_string = fs::read_to_string(config_file)
-            .with_context(|| format!("Unable to read {}", config_file.display()))?;
+        let config_string = read_config(config_file)?;
 
         let config: Config = serde_json::from_str(&config_string)
             .context("Unable to deserialize configuration data")?;
 
         Ok(config)
+    }
+
+    /// Gives an ID to this installation, and saves it: each hook is a new process,
+    /// and would otherwise look like another installation to the cloud.
+    pub(crate) fn add_install_id(&mut self, config_file: &Path) {
+        self.install_id = new_install_id();
+        info!("install id: {}", self.install_id);
+
+        // In one step, as other hooks may be reading the file
+        let saved = serde_json::to_string_pretty(self)
+            .map_err(anyhow::Error::from)
+            .and_then(|config| write_text(config_file, &config));
+        if let Err(e) = saved {
+            warn!("Unable to save the install id: {e:#}");
+        }
     }
 
     fn create_new() -> Self {
@@ -234,12 +250,15 @@ impl Config {
         // Try to load existing config, create new one if file doesn't exist
         // This avoids TOCTOU race between exists() check and read
         match Config::load_existing(&config_file) {
-            Ok(config) => {
+            Ok(mut config) => {
                 debug!("Config loaded successfully from {}", config_file.display());
                 // Fix permissions on existing config files (lazy upgrade for old installations)
                 // The settings were read, so not owning the file is no reason to ignore them
                 if let Err(e) = fix_config_file_permissions(&config_file) {
                     warn!("{e:#}");
+                }
+                if config.install_id.is_empty() {
+                    config.add_install_id(&config_file);
                 }
                 Ok(config)
             }
@@ -314,8 +333,37 @@ pub(crate) fn fix_config_file_permissions(_path: &std::path::Path) -> Result<()>
 #[must_use]
 pub fn blocks_unchecked_tools() -> bool {
     project_config_dir()
-        .and_then(|dir| Ok(fs::read_to_string(dir.join(CONFIG_FILE_NAME))?))
+        .and_then(|dir| read_config(&dir.join(CONFIG_FILE_NAME)))
         .is_ok_and(|content| blocks_unchecked_tools_in(&content))
+}
+
+/// Reads a configuration file, which may have been written by hand: on Windows,
+/// `PowerShell` and some editors save text as UTF-16, or as UTF-8 with a BOM.
+fn read_config(config_file: &Path) -> Result<String> {
+    fs::read(config_file)
+        .map(|content| decode_config(&content))
+        .with_context(|| format!("Unable to read {}", config_file.display()))
+}
+
+pub(crate) fn decode_config(content: &[u8]) -> String {
+    let utf16 = |content: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = content.as_chunks().0.iter().copied().map(unit).collect();
+        String::from_utf16_lossy(&units)
+    };
+
+    match content {
+        [0xFF, 0xFE, content @ ..] => utf16(content, u16::from_le_bytes),
+        [0xFE, 0xFF, content @ ..] => utf16(content, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, content @ ..] | content => String::from_utf8_lossy(content).into_owned(),
+    }
+}
+
+/// What a setting looks like in a configuration that cannot be parsed, or None
+/// when it is not there. Anything other than `true` counts as false.
+fn visible_setting(content: &str, name: &str) -> Option<bool> {
+    let compact: String = content.split_whitespace().collect();
+    let (_, value) = compact.split_once(&format!("\"{name}\":"))?;
+    Some(value.starts_with("true"))
 }
 
 pub(crate) fn blocks_unchecked_tools_in(content: &str) -> bool {
@@ -323,10 +371,7 @@ pub(crate) fn blocks_unchecked_tools_in(content: &str) -> bool {
         return config.user.audit_tool_use && !config.user.fail_open;
     }
 
-    let compact: String = content.split_whitespace().collect();
-    compact
-        .split_once("\"fail_open\":")
-        .is_some_and(|(_, value)| !value.starts_with("true"))
+    visible_setting(content, "fail_open") == Some(false)
 }
 
 /// Reads the debug flag from config without triggering permission fixes.
@@ -347,7 +392,7 @@ pub fn is_debug_mode_enabled() -> bool {
     let config_file = config_dir.join(PROJECT_NAME).join(CONFIG_FILE_NAME);
 
     // Try to read and parse config file directly
-    let Ok(content) = fs::read_to_string(&config_file) else {
+    let Ok(content) = read_config(&config_file) else {
         return false;
     };
 
@@ -525,8 +570,17 @@ pub fn set_debug_mode(enable: bool) -> Result<()> {
 /// Returns: true if auto-upgrade is enabled (default), false if disabled
 #[must_use]
 pub fn is_auto_upgrade_enabled() -> bool {
-    // Default to enabled if config can't be loaded
-    Config::load().map_or(true, |config| config.user.auto_upgrade)
+    if let Ok(config) = Config::load() {
+        return config.user.auto_upgrade;
+    }
+
+    // Default to enabled if config can't be loaded, unless it was visibly turned
+    // off: a mistake elsewhere in the file must not replace a pinned version.
+    project_config_dir()
+        .and_then(|dir| read_config(&dir.join(CONFIG_FILE_NAME)))
+        .map_or(true, |content| {
+            visible_setting(&content, "auto_upgrade") != Some(false)
+        })
 }
 
 /// Get the path to the debug log directory.

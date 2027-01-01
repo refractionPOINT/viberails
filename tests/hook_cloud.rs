@@ -138,6 +138,8 @@ fn unreachable_hook_url() -> String {
 struct Sandbox {
     _dir: tempfile::TempDir,
     root: PathBuf,
+    /// Where viberails is told that it is installed.
+    bin: PathBuf,
 }
 
 impl Sandbox {
@@ -157,7 +159,12 @@ impl Sandbox {
             serde_json::to_vec_pretty(&config).expect("serialize config"),
         )
         .expect("write config");
-        Self { _dir: dir, root }
+        let bin = root.join("bin");
+        Self {
+            _dir: dir,
+            root,
+            bin,
+        }
     }
 
     fn run(&self, args: &[&str], stdin: &str) -> Output {
@@ -166,14 +173,20 @@ impl Sandbox {
 
     /// Run the binary from the place it is installed in, as real hooks do.
     fn run_installed(&self, args: &[&str], stdin: &str) -> Output {
-        let program = self
-            .root
-            .join("bin")
-            .join(format!("viberails{}", std::env::consts::EXE_SUFFIX));
+        let program = self.installed_binary();
         if !program.exists() {
             std::fs::copy(env!("CARGO_BIN_EXE_viberails"), &program).expect("install viberails");
         }
         self.run_program(&program, args, stdin)
+    }
+
+    fn installed_binary(&self) -> PathBuf {
+        self.bin
+            .join(format!("viberails{}", std::env::consts::EXE_SUFFIX))
+    }
+
+    fn config_file(&self) -> PathBuf {
+        self.root.join("config").join("config.json")
     }
 
     fn upgrade_state(&self) -> Option<Value> {
@@ -190,7 +203,7 @@ impl Sandbox {
             .env("XDG_DATA_HOME", self.root.join("home"))
             .env("VIBERAILS_CONFIG_DIR", self.root.join("config"))
             .env("VIBERAILS_DATA_DIR", self.root.join("data"))
-            .env("VIBERAILS_BIN_DIR", self.root.join("bin"))
+            .env("VIBERAILS_BIN_DIR", &self.bin)
             .env("CODEX_HOME", self.root.join("home").join(".codex"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -517,6 +530,72 @@ fn unusable_event_with_fail_closed_blocks_if_it_is_a_tool_use() {
 }
 
 #[test]
+fn mistake_before_the_tool_name_with_fail_closed_blocks() {
+    let sandbox = Sandbox::new(&user(false), OID, &unreachable_hook_url());
+
+    let out = sandbox.run(
+        &["claude-callback"],
+        "{\"cwd\":\"C:\\Users\\jo\",\"tool_name\":\"Bash\",\"tool_input\":{}}\n",
+    );
+
+    assert_blocked_as_unchecked(&out, "Unable to read the hook event");
+}
+
+#[test]
+fn config_saved_as_utf16_is_used() {
+    let cloud = MockCloud::start(200, r#"{"success":false}"#);
+    let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+    let file = sandbox.config_file();
+    let config = std::fs::read_to_string(&file).expect("read config");
+    let utf16: Vec<u8> = std::iter::once(0xFEFF)
+        .chain(config.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    std::fs::write(&file, utf16).expect("write config");
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert_success(&out);
+    assert_eq!(block_answer(&out)["decision"], "block");
+}
+
+#[test]
+fn config_without_install_id_gets_one_that_stays() {
+    let cloud = MockCloud::start(200, r#"{"success":true}"#);
+    let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+    let file = sandbox.config_file();
+    let mut config: Value =
+        serde_json::from_slice(&std::fs::read(&file).expect("read config")).expect("parse config");
+    config
+        .as_object_mut()
+        .expect("config object")
+        .remove("install_id");
+    std::fs::write(&file, config.to_string()).expect("write config");
+
+    for _ in 0..2 {
+        assert_success(&sandbox.run(&["claude-callback"], &line(&tool_use())));
+    }
+
+    let requests = cloud.requests();
+    let id = |index: usize| requests[index].json()["meta_data"]["installation_id"].clone();
+    assert!(id(0).as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(id(0), id(1));
+}
+
+#[test]
+fn unusable_binary_directory_does_not_prevent_the_check() {
+    let cloud = MockCloud::start(200, r#"{"success":false}"#);
+    let mut sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
+    // It cannot be created in a file
+    sandbox.bin = sandbox.config_file().join("bin");
+
+    let out = sandbox.run(&["claude-callback"], &line(&tool_use()));
+
+    assert_success(&out);
+    assert_eq!(block_answer(&out)["decision"], "block");
+}
+
+#[test]
 fn event_on_several_lines_is_checked() {
     let cloud = MockCloud::start(200, r#"{"success":false}"#);
     let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
@@ -797,6 +876,18 @@ fn hook_does_not_check_when_auto_upgrade_is_off() {
     let sandbox = Sandbox::new(&user(true), OID, &cloud.hook_url());
 
     assert_success(&sandbox.run_installed(&["claude-callback"], &line(&tool_use())));
+
+    assert!(sandbox.upgrade_state().is_none());
+}
+
+#[test]
+fn hook_does_not_check_when_auto_upgrade_is_off_in_a_damaged_config() {
+    let sandbox = Sandbox::new(&user(true), OID, &unreachable_hook_url());
+    let file = sandbox.config_file();
+    let config = std::fs::read_to_string(&file).expect("read config");
+    std::fs::write(&file, config.trim_end().trim_end_matches('}')).expect("damage config");
+
+    sandbox.run_installed(&["claude-callback"], &line(&tool_use()));
 
     assert!(sandbox.upgrade_state().is_none());
 }

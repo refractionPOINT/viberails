@@ -5,7 +5,9 @@ use tempfile::NamedTempFile;
 use crate::common::PROJECT_NAME;
 use crate::config::loader::LcOrg;
 
-use super::super::loader::{Config, UserConfig, blocks_unchecked_tools_in, parse_team_url};
+use super::super::loader::{
+    Config, UserConfig, blocks_unchecked_tools_in, decode_config, parse_team_url,
+};
 
 #[test]
 fn test_user_config_default() {
@@ -136,8 +138,39 @@ fn test_config_load_existing_missing_fields() {
     assert!(config.user.fail_open);
     assert!(config.user.audit_tool_use);
     assert!(config.user.audit_prompts);
-    assert!(!config.install_id.is_empty());
     assert!(!config.org.authorized());
+}
+
+#[test]
+fn test_missing_install_id_is_added_once() {
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(br#"{"user": {"fail_open": false}}"#)
+        .unwrap();
+
+    let mut config = Config::load_existing(file.path()).unwrap();
+    assert!(config.install_id.is_empty());
+    config.add_install_id(file.path());
+
+    let saved = Config::load_existing(file.path()).unwrap();
+    assert!(!saved.install_id.is_empty());
+    assert_eq!(saved.install_id, config.install_id);
+    assert!(!saved.user.fail_open);
+}
+
+#[test]
+fn test_decode_config() {
+    let text = "{\"org\": \"Zoé\"}";
+    let utf16 = |bom: [u8; 2], bytes: fn(u16) -> [u8; 2]| {
+        let mut content = bom.to_vec();
+        content.extend(text.encode_utf16().flat_map(bytes));
+        content
+    };
+
+    assert_eq!(decode_config(text.as_bytes()), text);
+    assert_eq!(decode_config(format!("\u{feff}{text}").as_bytes()), text);
+    assert_eq!(decode_config(&utf16([0xFF, 0xFE], u16::to_le_bytes)), text);
+    assert_eq!(decode_config(&utf16([0xFE, 0xFF], u16::to_be_bytes)), text);
+    assert_eq!(decode_config(b""), "");
 }
 
 #[test]
@@ -148,7 +181,10 @@ fn test_blocks_unchecked_tools() {
         (r#"{"user":{}}"#, false),
         ("{}", false),
         // Tool uses are not checked at all, so there is nothing to block
-        (r#"{"user":{"fail_open":false,"audit_tool_use":false}}"#, false),
+        (
+            r#"{"user":{"fail_open":false,"audit_tool_use":false}}"#,
+            false,
+        ),
         // Not valid configurations
         ("{\"user\": {\n  \"fail_open\" : false,\n}", true),
         (r#"{"user":{"fail_open":"false"}}"#, true),

@@ -273,7 +273,7 @@ impl<'a> CloudQuery<'a> {
 
         // Measure API round-trip latency
         let start = Instant::now();
-        let ret = self.send(&req);
+        let ret = self.send(&req, &Outage::of_notifications());
         let latency_ms = start.elapsed().as_millis();
 
         match &ret {
@@ -293,8 +293,7 @@ impl<'a> CloudQuery<'a> {
     }
 
     /// Sends a request, unless the cloud recently stopped responding.
-    fn send(&self, req: &CloudRequest) -> Result<minreq::Response> {
-        let outage = Outage::new();
+    fn send(&self, req: &CloudRequest, outage: &Outage) -> Result<minreq::Response> {
         outage.check()?;
 
         let request = minreq::post(&self.url)
@@ -339,7 +338,7 @@ impl<'a> CloudQuery<'a> {
 
         // Measure API round-trip latency
         let start = Instant::now();
-        let res = self.send(&req)?;
+        let res = self.send(&req, &Outage::of_authorizations())?;
         let latency_ms = start.elapsed().as_millis();
 
         debug!(

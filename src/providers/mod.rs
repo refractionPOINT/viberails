@@ -15,6 +15,7 @@ pub mod cursor;
 pub mod discovery;
 pub mod gemini;
 mod hook_file;
+pub(crate) use hook_file::write_text;
 pub mod openclaw;
 pub mod opencode;
 pub mod registry;
@@ -257,8 +258,8 @@ pub trait LLmProviderTrait: Display {
                 Ok(())
             }
             HookDecision::Block => {
-                let resp_string = serde_json::to_string(&answer)
-                    .context("Failed to serialize hook response")?;
+                let resp_string =
+                    serde_json::to_string(&answer).context("Failed to serialize hook response")?;
 
                 info!("decision json: {resp_string}");
 

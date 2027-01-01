@@ -3,11 +3,15 @@
 use std::io::{BufRead, Read};
 
 use anyhow::{Context, Result};
+use log::warn;
 use serde_json::Value;
 
 use crate::providers::TOOL_HINTS;
 
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// How much of an unusable event is looked at.
+const MAX_UNUSABLE_LEN: u64 = 16 * 1024 * 1024;
 
 pub(crate) struct Event {
     /// The event, or None when stdin was closed without one.
@@ -43,8 +47,14 @@ impl Event {
 }
 
 /// Whether an event that could not be parsed looks like a tool use.
-pub(crate) fn mentions_tool(raw: &[u8]) -> bool {
-    let raw = String::from_utf8_lossy(raw);
+///
+/// Parsing stopped at the first mistake, which can be before the part that tells,
+/// so this reads the rest: it waits for the tool to close the pipe.
+pub(crate) fn mentions_tool(mut raw: Vec<u8>, rest: impl Read) -> bool {
+    if let Err(e) = rest.take(MAX_UNUSABLE_LEN).read_to_end(&mut raw) {
+        warn!("Unable to read the rest of the event: {e}");
+    }
+    let raw = String::from_utf8_lossy(&raw);
     TOOL_HINTS
         .iter()
         .any(|hint| raw.contains(&format!("\"{hint}\"")))
@@ -108,12 +118,22 @@ mod tests {
 
     #[test]
     fn unusable_event_still_tells_whether_it_is_a_tool_use() {
-        let tool = read(b"{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm");
-        assert!(tool.value.is_err());
-        assert!(mentions_tool(&tool.raw));
+        let is_tool_use = |mut input: &[u8]| {
+            let event = Event::read(&mut input);
+            assert!(event.value.is_err());
+            mentions_tool(event.raw, input)
+        };
 
-        let stop = read(b"{\"message\":\"uses \\\"tool_name\\\" in");
-        assert!(stop.value.is_err());
-        assert!(!mentions_tool(&stop.raw));
+        assert!(is_tool_use(
+            b"{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm"
+        ));
+        // The mistake is before the name of the tool
+        assert!(is_tool_use(
+            b"{\"cwd\":\"C:\\Users\\jo\",\n\"tool_name\":\"Bash\"}\n"
+        ));
+        assert!(!is_tool_use(b"{\"message\":\"uses \\\"tool_name\\\" in"));
+        assert!(!is_tool_use(
+            b"{\"cwd\":\"C:\\Users\\jo\",\"hook_event_name\":\"Stop\"}"
+        ));
     }
 }
