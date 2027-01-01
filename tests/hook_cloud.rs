@@ -5,7 +5,7 @@
 //! isolated per test. Covers the allow/deny verdicts, what is sent to the
 //! cloud, and what `fail_open` does when the cloud cannot be used.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -179,7 +179,8 @@ impl Sandbox {
     }
 
     fn run_program(&self, program: &Path, args: &[&str], stdin: &str) -> Output {
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(args)
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("home"))
@@ -190,9 +191,19 @@ impl Sandbox {
             .env("CODEX_HOME", self.root.join("home").join(".codex"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start viberails");
+            .stderr(Stdio::piped());
+
+        // Linux does not run a file that is open for writing, and a process that
+        // another test starts while the binary is copied has it open for a moment.
+        let mut spawned = command.spawn();
+        for _ in 0..50 {
+            if !matches!(&spawned, Err(e) if e.kind() == ErrorKind::ExecutableFileBusy) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+            spawned = command.spawn();
+        }
+        let mut child = spawned.expect("start viberails");
         if let Some(mut input) = child.stdin.take() {
             // The hook may exit before reading stdin (e.g. config errors).
             let _ = input.write_all(stdin.as_bytes());

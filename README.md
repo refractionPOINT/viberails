@@ -123,7 +123,7 @@ Codex does not run a hook until you approve it. After `viberails install`, start
 
 Viberails installs its Copilot hooks in `~/.copilot/hooks/viberails.json` (or `$COPILOT_HOME/hooks/viberails.json`), which needs Copilot CLI 1.0.21 or later.
 
-Earlier versions wrote them to `.github/hooks/hooks.json` in the repository instead, with the path of one person's home directory. **If that file was committed, Copilot refuses every command of anyone who does not have Viberails at the same path**, Copilot's cloud agent included. To fix a repository, run `viberails install` from inside it: the old hooks are removed from the file, and hooks that are not from Viberails stay. Then commit the change.
+Earlier versions wrote them to `.github/hooks/hooks.json` in the repository instead, with the path of one person's home directory. **If that file was committed, Copilot refuses every command of anyone who trusts the folder and does not have Viberails at the same path.** To fix a repository, run `viberails install` from inside it: the old hooks are removed from the file, and hooks that are not from Viberails stay. Then commit the change.
 
 #### OpenCode: plugin file
 
